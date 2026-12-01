@@ -3,6 +3,7 @@ from unittest.mock import Mock, patch
 
 from app.context.windows_context import (
     SelfWindowExcludedError,
+    ForegroundWindowInfo,
     WindowsContextProvider,
     get_foreground_window_handle,
     get_process_name,
@@ -14,6 +15,10 @@ from app.core import ContextSnapshot
 
 class WindowsContextProviderTests(unittest.TestCase):
     def setUp(self):
+        self.monitor_patch = patch("app.context.windows_context.win32api")
+        self.monitors = self.monitor_patch.start()
+        self.addCleanup(self.monitor_patch.stop)
+        self.monitors.GetMonitorInfo.return_value = {"Flags": 1}
         self.screenshot = Mock()
         self.screenshot.capture_primary_screen.return_value = b"\xff\xd8demo"
 
@@ -41,7 +46,9 @@ class WindowsContextProviderTests(unittest.TestCase):
     @patch("app.context.windows_context.psutil")
     @patch("app.context.windows_context.win32process")
     @patch("app.context.windows_context.win32gui")
-    def test_only_exact_pid_is_self_not_every_python_process(self, gui, process, psutil):
+    def test_only_exact_pid_is_self_not_every_python_process(
+        self, gui, process, psutil
+    ):
         gui.GetForegroundWindow.return_value = 55
         gui.GetWindowText.return_value = "student_script.py"
         process.GetWindowThreadProcessId.return_value = (1, 444)
@@ -89,11 +96,10 @@ class WindowsContextProviderTests(unittest.TestCase):
 
     def test_capture_uses_shared_model_and_existing_screenshot_provider(self):
         provider = self._provider()
-        info = Mock(
-            is_self=False,
-            app_name="msedge.exe",
-            window_title="Priority scheduling - Search",
+        info = ForegroundWindowInfo(
+            101, 202, "msedge.exe", "Priority scheduling - Search"
         )
+        provider.get_foreground_window = Mock(return_value=info)
 
         snapshot = provider.capture("Finish scheduling lab", window_info=info)
 
@@ -101,6 +107,31 @@ class WindowsContextProviderTests(unittest.TestCase):
         self.assertEqual(snapshot.app_name, "msedge.exe")
         self.assertEqual(snapshot.screenshot, b"\xff\xd8demo")
         self.screenshot.capture_primary_screen.assert_called_once_with()
+
+    def test_secondary_monitor_never_sends_unrelated_primary_screen(self):
+        provider = self._provider()
+        info = ForegroundWindowInfo(101, 202, "Code.exe", "tests.py")
+        provider.get_foreground_window = Mock(return_value=info)
+        self.monitors.GetMonitorInfo.return_value = {"Flags": 0}
+        with self.assertRaisesRegex(RuntimeError, "主显示器"):
+            provider.capture("Write tests", window_info=info)
+        self.screenshot.capture_primary_screen.assert_not_called()
+
+    def test_move_to_secondary_during_capture_discards_image(self):
+        provider = self._provider()
+        info = ForegroundWindowInfo(101, 202, "Code.exe", "tests.py")
+        provider.get_foreground_window = Mock(return_value=info)
+        self.monitors.GetMonitorInfo.side_effect = [{"Flags": 1}, {"Flags": 0}]
+        with self.assertRaisesRegex(RuntimeError, "主显示器"):
+            provider.capture("Write tests", window_info=info)
+
+    def test_window_changed_during_screenshot_is_discarded(self):
+        provider = self._provider()
+        before = ForegroundWindowInfo(101, 202, "Code.exe", "tests.py")
+        after = ForegroundWindowInfo(102, 203, "msedge.exe", "Unrelated page")
+        provider.get_foreground_window = Mock(side_effect=[before, after])
+        with self.assertRaises(RuntimeError):
+            provider.capture("Write tests", window_info=before)
 
     @patch("app.context.windows_context.psutil")
     @patch("app.context.windows_context.win32process")

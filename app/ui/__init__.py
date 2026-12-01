@@ -1,17 +1,13 @@
-"""FlowGuard desktop presentation layer.
-
-The PyQt dependency is loaded lazily so foundation tests and headless CLI
-users do not need a desktop Qt runtime just to import the package.
-"""
+"""Lazy desktop entry point keeps headless checks free of Qt."""
 
 
-def launch() -> int:
-    from .main_window import launch as _launch
+def launch(*, demo=False, data_dir=None):
+    from .main_window import launch as launch_window
 
-    return _launch()
+    return launch_window(demo=demo, data_dir=data_dir)
 
 
-def __getattr__(name: str):
+def __getattr__(name):
     if name == "FlowGuardWindow":
         from .main_window import FlowGuardWindow
 

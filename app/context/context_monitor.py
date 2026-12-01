@@ -41,6 +41,7 @@ class ContextMonitor:
         self._task: str | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._retry_event = threading.Event()
 
     @property
     def running(self) -> bool:
@@ -62,6 +63,9 @@ class ContextMonitor:
         self.last_triggered = False
         self.last_error = None
         try:
+            if self._retry_event.is_set():
+                self._retry_event.clear()
+                self.detector.rearm_current()
             info = self.provider.get_foreground_window()
             self.last_window = info
             excluded = info.is_self or not info.available
@@ -74,6 +78,8 @@ class ContextMonitor:
             if not self.last_triggered:
                 return None
 
+            if self._stop_event.is_set():
+                return None
             snapshot = self.provider.capture(self._task, window_info=info)
         except Exception as exc:
             self.last_error = exc
@@ -84,6 +90,8 @@ class ContextMonitor:
             self._report_error(exc)
             return None
 
+        if self._stop_event.is_set():
+            return None
         if self.on_snapshot is not None:
             try:
                 self.on_snapshot(snapshot)
@@ -91,6 +99,9 @@ class ContextMonitor:
                 self.last_error = exc
                 self._report_error(exc)
         return snapshot
+
+    def request_retry(self) -> None:
+        self._retry_event.set()
 
     def start(self, task: str) -> None:
         """Start a daemon polling thread for one task session."""

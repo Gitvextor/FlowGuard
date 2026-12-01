@@ -1,3 +1,5 @@
+> 历史规划 / 阶段交接文档。当前实现、入口与验证结果以 [README](../README.md)、[功能地图](FEATURE_MAP.md) 和 [交付说明](DELIVERY.md) 为准。
+
 # FlowGuard Handoff 01
 
 ## Basic information

@@ -1,0 +1,30 @@
+{
+  "date": "2026-12-01",
+  "base_commit": "113e549044b5f2f01905172d940b3774c0757d9a",
+  "tests_passed": 60,
+  "static": "pass",
+  "desktop_screenshot_smoke": "pass",
+  "qt_visual_states": 6,
+  "synthetic_baseline_cases": 36,
+  "native_packaged_ui": [
+    "startup without Python command",
+    "start",
+    "main task",
+    "necessary detour",
+    "distraction with productive anchor",
+    "select history row",
+    "type correction reason",
+    "keyboard state selection",
+    "save correction",
+    "return to main task",
+    "Ctrl+Enter pause",
+    "timer frozen while paused",
+    "Ctrl+Enter resume preserving 4 events",
+    "end preserves history",
+    "audit files match UI",
+    "native save-file dialog export; saved JSON matches original judgments and correction audit"
+  ],
+  "live_model_evaluated": false,
+  "executable_sha256": "21b51dec7569665e0be3357f15858fe9e5bf2648706487951911113308947319",
+  "verification_scope": "Local verification before publication; remote CI status is recorded in GitHub Actions."
+}

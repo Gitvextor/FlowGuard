@@ -1,10 +1,14 @@
-"""Platform-independent FlowGuard execution skeleton."""
+"""Session lifecycle and generation-safe classification pipeline."""
 
 from collections.abc import Callable
 from datetime import datetime
 from threading import RLock
 
-from app.core.interfaces import ActivityClassifier, ContextProvider, ResumeAnchorGenerator
+from app.core.interfaces import (
+    ActivityClassifier,
+    ContextProvider,
+    ResumeAnchorGenerator,
+)
 from app.core.models import (
     ActivityState,
     ClassificationResult,
@@ -15,16 +19,18 @@ from app.core.models import (
 from app.storage.session_store import SessionStore
 
 
-class FlowGuardController:
-    """Run the fixed Context -> Classifier -> History -> Resume -> Callback chain."""
+class StaleContextError(RuntimeError):
+    pass
 
+
+class FlowGuardController:
     def __init__(
         self,
         context_provider: ContextProvider,
         classifier: ActivityClassifier,
         history_store: SessionStore,
         resume_generator: ResumeAnchorGenerator,
-        on_result: Callable[[ContextSnapshot, ClassificationResult, ResumeAnchor], None] | None = None,
+        on_result: Callable | None = None,
     ) -> None:
         self.context_provider = context_provider
         self.classifier = classifier
@@ -33,70 +39,98 @@ class FlowGuardController:
         self.on_result = on_result
         self.task: str | None = None
         self.running = False
+        self.paused = False
         self._generation = 0
         self._state_lock = RLock()
 
+    @property
+    def generation(self) -> int:
+        with self._state_lock:
+            return self._generation
+
     def start(self, task: str) -> str:
-        normalized_task = task.strip()
-        if not normalized_task:
+        task = task.strip()
+        if not task:
             raise ValueError("A non-empty task is required to start FlowGuard.")
         with self._state_lock:
-            if self.running:
-                raise RuntimeError("FlowGuard is already running.")
-            session_id = self.history_store.start_session(normalized_task)
-            self.task = normalized_task
+            if self.task is not None:
+                raise RuntimeError("End the current session before starting another.")
+            session_id = self.history_store.start_session(task)
+            self.task = task
             self.running = True
+            self.paused = False
             self._generation += 1
             return session_id
 
-    def process_once(self) -> tuple[ContextSnapshot, ClassificationResult, ResumeAnchor]:
+    def pause(self) -> None:
         with self._state_lock:
-            if not self.running or not self.task:
-                raise RuntimeError("Start FlowGuard before processing context.")
-            task = self.task
+            if not self.running:
+                return
+            self.history_store.set_status("paused")
+            self.running = False
+            self.paused = True
+            self._generation += 1
 
+    def resume(self) -> None:
+        with self._state_lock:
+            if not self.paused or not self.task:
+                raise RuntimeError("No paused session to resume.")
+            self.history_store.set_status("active")
+            self.running = True
+            self.paused = False
+            self._generation += 1
+
+    def process_once(
+        self,
+    ) -> tuple[ContextSnapshot, ClassificationResult, ResumeAnchor]:
+        with self._state_lock:
+            self._require_current(self._generation)
+            task, generation = self.task, self._generation
         context = self.context_provider.capture(task)
-        return self.process_snapshot(context)
+        return self.process_snapshot(context, generation=generation)
+
+    def _require_current(self, generation: int) -> None:
+        if not self.running or generation != self._generation:
+            raise StaleContextError(
+                "Discarded context from an inactive or replaced session."
+            )
 
     def process_snapshot(
-        self, context: ContextSnapshot
+        self, context: ContextSnapshot, *, generation: int | None = None
     ) -> tuple[ContextSnapshot, ClassificationResult, ResumeAnchor]:
-        """Classify an already captured snapshot from a context monitor.
-
-        The Windows context monitor owns polling and screenshot triggers. This
-        entry point lets the UI consume its snapshots without a second capture
-        loop.
-        """
-
         with self._state_lock:
-            if not self.running or not self.task:
-                raise RuntimeError("Start FlowGuard before processing context.")
+            generation = self._generation if generation is None else generation
+            self._require_current(generation)
+            if context.task != self.task:
+                raise StaleContextError(
+                    "Snapshot task does not match the active session."
+                )
             task = self.task
-            generation = self._generation
         result = self.classifier.classify(context)
         with self._state_lock:
-            if not self.running or generation != self._generation:
-                raise RuntimeError("Discarded a result from a stopped or replaced session.")
+            self._require_current(generation)
             event = HistoryEvent(
-                timestamp=context.timestamp,
-                app_name=context.app_name,
-                window_title=context.window_title,
-                state=result.state,
-                summary=result.task_relation or result.reason,
+                context.timestamp,
+                context.app_name,
+                context.window_title,
+                result.state,
+                result.task_relation or result.reason,
             )
+            history = self.history_store.get_events() + [event]
+            anchor = self.resume_generator.generate(task, history)
+            self._require_current(generation)
             self.history_store.append_event(event)
-            history = self.history_store.get_recent_events()
-        anchor = self.resume_generator.generate(task, history)
-        if self.on_result:
-            self.on_result(context, result, anchor)
-        return context, result, anchor
+            if self.on_result:
+                self.on_result(context, result, anchor)
+            return context, result, anchor
 
     def stop(self) -> None:
         with self._state_lock:
-            if self.running:
+            if self.task is not None:
                 self.history_store.end_session()
-                self._generation += 1
+            self._generation += 1
             self.running = False
+            self.paused = False
             self.task = None
 
 
@@ -135,7 +169,11 @@ class MockResumeGenerator:
     def generate(self, task: str, history: list[HistoryEvent]) -> ResumeAnchor:
         latest = history[-1] if history else None
         return ResumeAnchor(
-            last_position=(f"{latest.window_title} ({latest.app_name})" if latest else "No productive context yet."),
+            last_position=(
+                f"{latest.window_title} ({latest.app_name})"
+                if latest
+                else "No productive context yet."
+            ),
             current_problem="Mock mode does not infer an unresolved problem.",
             next_step=f"Return to: {task}",
         )

@@ -20,12 +20,18 @@ class HistoryResumeAnchorGenerator:
             )
 
         last = productive_events[-1]
-        location = " · ".join(part for part in (last.app_name, last.window_title) if part)
+        location = " · ".join(
+            part for part in (last.app_name, last.window_title) if part
+        )
         summary = " ".join(last.summary.split())[:180]
         latest = history[-1]
 
         if latest.state is ActivityState.DISTRACTION:
-            current_problem = "最近轨迹出现偏航；此前记录没有明确说明待解决的问题。"
+            current_problem = (
+                f"此前记录：{summary}"
+                if summary
+                else "此前记录没有明确说明待解决的问题。"
+            )
             next_step = f"回到 {location}，从刚才的任务上下文继续。"
         elif last.state is ActivityState.NECESSARY_DETOUR:
             current_problem = summary or "刚才在查找与任务相关的信息。"

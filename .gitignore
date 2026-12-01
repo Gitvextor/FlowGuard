@@ -11,3 +11,9 @@ pptx_*/
 pptx_tools/.cache/
 *.pptx
 *.pptx.inspect.ndjson
+
+# Local sessions and verification artifacts.
+verification/
+.flowguard/
+sessions/
+*.spec

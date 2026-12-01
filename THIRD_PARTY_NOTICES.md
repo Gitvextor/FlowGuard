@@ -19,3 +19,14 @@ The INA MIT notice remains in `third_party/INA/LICENSE`. No INA macOS-specific Q
 ## Runtime libraries
 
 The project uses Pillow, mss, requests, google-genai, PyQt6, pywin32, psutil, and python-dotenv. Their licenses remain with their respective authors; install them from the package indexes specified in `requirements.txt`.
+
+
+## Design references in this revision
+
+The Red Dot page for [Flow by Moleskine](https://www.red-dot.org/project/flow-55389) was visually reviewed for calm workspace hierarchy. No image, icon, font file, brand asset or frontend source from that project was incorporated. FlowGuard's interface is drawn by its own Qt code using system fonts.
+
+## Local packaged build
+
+`scripts/build_windows.ps1` copies installed package license files and a version manifest to `dependency-licenses/` next to the executable. This manifest includes build-environment tools and is not a minimal runtime software bill of materials.
+
+The local build is unsigned and has not been published. PyQt6 has GPL/commercial licensing requirements independent of this repository's original-code terms. Public binary redistribution requires resolving the applicable combined-work licensing and source obligations; no commercial Qt license is asserted here. This revision preserves the existing repository license and upstream notices.

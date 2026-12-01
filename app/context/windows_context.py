@@ -21,9 +21,11 @@ except ImportError:  # pragma: no cover - exercised on non-Windows environments.
     psutil = None
 
 try:
+    import win32api
     import win32gui
     import win32process
 except ImportError:  # pragma: no cover - exercised on non-Windows environments.
+    win32api = None
     win32gui = None
     win32process = None
 
@@ -200,7 +202,14 @@ class WindowsContextProvider(ContextProvider):
                 "FlowGuard's own window is excluded from context capture."
             )
 
+        if not info.available:
+            raise RuntimeError("当前没有可采集的前台窗口。")
+        if window_info is not None:
+            self._verify_current_window(info)
+        self._verify_primary_monitor(info)
         screenshot = self.screenshot_provider.capture_primary_screen()
+        self._verify_current_window(info)
+        self._verify_primary_monitor(info)
         return ContextSnapshot(
             timestamp=datetime.now().astimezone(),
             task=task,
@@ -208,6 +217,24 @@ class WindowsContextProvider(ContextProvider):
             window_title=info.window_title,
             screenshot=screenshot,
         )
+
+    def _verify_current_window(self, expected: ForegroundWindowInfo) -> None:
+        current = self.get_foreground_window()
+        if (
+            current.is_self
+            or not current.available
+            or (current.hwnd, current.pid, current.context_key)
+            != (expected.hwnd, expected.pid, expected.context_key)
+        ):
+            raise RuntimeError("采集期间前台窗口已变化；等待窗口稳定后重试。")
+
+    @staticmethod
+    def _verify_primary_monitor(info: ForegroundWindowInfo) -> None:
+        if win32api is None:
+            raise RuntimeError("无法确认主显示器，已跳过截图。")
+        monitor = win32api.MonitorFromWindow(info.hwnd, 0)
+        if not monitor or not win32api.GetMonitorInfo(monitor)["Flags"] & 1:
+            raise RuntimeError("当前仅支持主显示器。请将工作窗口移回主屏。")
 
     def _process_name(self, pid: int | None) -> tuple[str, str | None]:
         if not pid:

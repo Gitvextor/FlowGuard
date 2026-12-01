@@ -1,6 +1,6 @@
 # INA reuse audit
 
-Source repository: [IntentAssistant/INA](https://github.com/IntentAssistant/INA), pinned at `db149cd98e817ad0b1bf6116ecd3b4406c35ecab`. The complete upstream tree is preserved unchanged in `third_party/INA`; the working clone is `../_upstream_INA`. INA is MIT-licensed, and its original `LICENSE` is included in both copies.
+Source repository: [IntentAssistant/INA](https://github.com/IntentAssistant/INA), pinned at `db149cd98e817ad0b1bf6116ecd3b4406c35ecab`. The complete upstream tree is preserved unchanged in `third_party/INA`. INA is MIT-licensed, and its original `LICENSE` is included in the preserved tree.
 
 | INA area | Decision | FlowGuard use |
 |---|---|---|

@@ -41,7 +41,9 @@ class LLMClient:
                     break
                 compressed = self._encode_jpeg(source, quality)
             if len(compressed) > max_size:
-                raise ValueError("Screenshot remains larger than the configured API limit.")
+                raise ValueError(
+                    "Screenshot remains larger than the configured API limit."
+                )
 
             return compressed, base64.b64encode(compressed).decode("ascii")
         except Exception as exc:
@@ -70,7 +72,20 @@ class LLMClient:
             parsed = self._parse_json_response(raw)
             return {"data": parsed, "raw_response": raw, "context": context or {}}
         except Exception as exc:
-            return {"error": str(exc), "context": context or {}}
+            return {"error": self._safe_error(exc), "context": context or {}}
+
+    def _safe_error(self, error: Exception) -> str:
+        if isinstance(error, requests.Timeout):
+            return "模型请求超时，请稍后重试。"
+        if isinstance(error, requests.HTTPError):
+            status = (
+                error.response.status_code if error.response is not None else "unknown"
+            )
+            return f"模型服务返回 HTTP {status}；请检查配置或稍后重试。"
+        message = str(error)
+        if self.settings.api_key:
+            message = message.replace(self.settings.api_key, "[redacted]")
+        return message[:400]
 
     def test_api(self) -> dict:
         """Make a minimal provider request and return a non-throwing status."""
@@ -83,7 +98,7 @@ class LLMClient:
                 text = self._request_gemini_text("Reply with OK.")
             return {"success": bool(text), "message": text[:100]}
         except Exception as exc:
-            return {"success": False, "message": str(exc)}
+            return {"success": False, "message": self._safe_error(exc)}
 
     def _analyze_openai(self, base64_image: str, prompt: str) -> str:
         payload = {
@@ -95,7 +110,9 @@ class LLMClient:
                         {"type": "text", "text": prompt},
                         {
                             "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"},
+                            "image_url": {
+                                "url": f"data:image/jpeg;base64,{base64_image}"
+                            },
                         },
                     ],
                 }
@@ -105,7 +122,10 @@ class LLMClient:
         }
         response = requests.post(
             f"{self.settings.base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {self.settings.api_key}", "Content-Type": "application/json"},
+            headers={
+                "Authorization": f"Bearer {self.settings.api_key}",
+                "Content-Type": "application/json",
+            },
             json=payload,
             timeout=self.settings.timeout_seconds,
         )
@@ -121,7 +141,10 @@ class LLMClient:
         }
         response = requests.post(
             f"{self.settings.base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {self.settings.api_key}", "Content-Type": "application/json"},
+            headers={
+                "Authorization": f"Bearer {self.settings.api_key}",
+                "Content-Type": "application/json",
+            },
             json=payload,
             timeout=self.settings.timeout_seconds,
         )
@@ -131,7 +154,10 @@ class LLMClient:
     def _analyze_gemini(self, image: bytes, prompt: str) -> str:
         from google import genai
 
-        client = genai.Client(api_key=self.settings.api_key)
+        client = genai.Client(
+            api_key=self.settings.api_key,
+            http_options={"timeout": int(self.settings.timeout_seconds * 1000)},
+        )
         try:
             response = client.models.generate_content(
                 model=self.settings.model,
@@ -146,9 +172,14 @@ class LLMClient:
     def _request_gemini_text(self, prompt: str) -> str:
         from google import genai
 
-        client = genai.Client(api_key=self.settings.api_key)
+        client = genai.Client(
+            api_key=self.settings.api_key,
+            http_options={"timeout": int(self.settings.timeout_seconds * 1000)},
+        )
         try:
-            response = client.models.generate_content(model=self.settings.model, contents=prompt)
+            response = client.models.generate_content(
+                model=self.settings.model, contents=prompt
+            )
         finally:
             client.close()
         if not response.text:
@@ -158,7 +189,9 @@ class LLMClient:
     @staticmethod
     def _parse_json_response(content: str) -> Any:
         """Parse plain JSON or a fenced JSON response while preserving text fallback."""
-        stripped = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.IGNORECASE)
+        stripped = re.sub(
+            r"^```(?:json)?\s*|\s*```$", "", content.strip(), flags=re.IGNORECASE
+        )
         try:
             return json.loads(stripped)
         except json.JSONDecodeError:

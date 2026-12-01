@@ -1,465 +1,634 @@
-"""Small Windows-first dashboard for the FlowGuard foundation.
-
-The UI consumes the stable controller and model contracts. The context monitor
-owns polling; vision classification runs outside the Qt event loop.
-"""
+"""Native task companion with explicit demo and generation-safe background analysis."""
 
 from __future__ import annotations
-
 import sys
-from concurrent.futures import ThreadPoolExecutor
+import time
+import threading
+from datetime import datetime
 from pathlib import Path
-
 from PyQt6.QtCore import QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QShortcut, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
-    QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
-    QPushButton,
-    QSizePolicy,
+    QFileDialog,
+    QSystemTrayIcon,
+    QDialog,
     QVBoxLayout,
-    QWidget,
+    QFormLayout,
+    QComboBox,
+    QLineEdit,
+    QDialogButtonBox,
+    QListWidgetItem,
+    QMessageBox,
 )
-
 from app.controller.base_controller import (
     FlowGuardController,
     MockClassifier,
     MockContextProvider,
+    StaleContextError,
 )
 from app.ai import HistoryResumeAnchorGenerator, LLMActivityClassifier, LLMClient
 from app.config.api_config import APISettings
 from app.context import ContextMonitor, WindowsContextProvider
-from app.core.models import ActivityState, ClassificationResult, ContextSnapshot, ResumeAnchor
+from app.core.models import ActivityState, ContextSnapshot
+from app.notifications import NotificationPolicy
 from app.storage.session_store import SessionStore
+from .widgets import STATE_STYLE, label, app_icon
+from .settings_dialog import SettingsDialog
+from .layout import DashboardLayout
+from .theme import STYLE
+
+DEMO_TASK = "完成 Priority Scheduling 实验与报告"
+DEMO_STEPS = [
+    ("Code.exe", "scheduler.py · Priority Scheduling 实验"),
+    ("msedge.exe", "Priority scheduling documentation · 查阅调度算法"),
+    ("msedge.exe", "bilibili · 无关娱乐推荐"),
+    ("Code.exe", "test_scheduler.py · 验证调度结果"),
+]
 
 
-COLORS = {
-    "canvas": "#08111F",
-    "panel": "#0F1D31",
-    "panel_2": "#122640",
-    "line": "#233A56",
-    "text": "#F2F6FC",
-    "muted": "#9FB1C7",
-    "cyan": "#36E6D0",
-    "green": "#8BE28A",
-    "gold": "#F4C96B",
-    "violet": "#AFA4FF",
-    "red": "#FF8A8A",
-}
-
-
-STATE_LABELS = {
-    ActivityState.MAIN_TASK: ("主任务", COLORS["green"]),
-    ActivityState.NECESSARY_DETOUR: ("必要绕路", COLORS["gold"]),
-    ActivityState.DISTRACTION: ("真正偏航", COLORS["red"]),
-}
-
-
-def _card() -> QFrame:
-    frame = QFrame()
-    frame.setObjectName("card")
-    frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-    return frame
-
-
-class FlowGuardWindow(QMainWindow):
-    """Readable single-window dashboard for a declared task."""
-
+class FlowGuardWindow(QMainWindow, DashboardLayout):
     snapshot_signal = pyqtSignal(object)
     monitor_error_signal = pyqtSignal(object)
-    analysis_result_signal = pyqtSignal(object)
-    analysis_error_signal = pyqtSignal(object)
-    analysis_done_signal = pyqtSignal(int)
+    analysis_signal = pyqtSignal(object)
 
-    def __init__(self, controller: FlowGuardController | None = None) -> None:
+    def __init__(self, controller=None, *, demo=False, data_dir=None):
         super().__init__()
         self.setWindowTitle("FlowGuard · 任务护航")
-        self.resize(1120, 760)
-        self.live_provider = WindowsContextProvider()
-        self.live_dependency_error = self.live_provider._dependency_error()
-        self._model_mode = "custom" if controller is not None else "demo"
-        self._model_message = ""
+        self.setWindowIcon(app_icon())
+        self.resize(1240, 900)
+        self.setMinimumSize(820, 650)
+        self._closing = self._running = self._analysis_busy = False
         self._generation = 0
-        self._closing = False
-        self._analysis_busy = False
-        self._queued_snapshot: ContextSnapshot | None = None
-        self._analysis_executor = ThreadPoolExecutor(
-            max_workers=1,
-            thread_name_prefix="FlowGuardAnalysis",
-        )
-        self.controller = controller or self._build_controller()
-        self.monitor: ContextMonitor | None = None
-        self._running = False
-        self._last_event_marker: tuple[str, str, str, str] | None = None
-
-        self.task_input = QLineEdit()
-        self.task_input.setPlaceholderText("先写下你现在要完成的任务，例如：完成调度实验并整理报告")
-        self.start_button = QPushButton("开始护航")
-        self.start_button.setObjectName("primaryButton")
-        self.start_button.clicked.connect(self.toggle_session)
-        self.session_badge = QLabel("未开始")
-        self.session_badge.setObjectName("badge")
-
-        self.state_value = QLabel("—")
-        self.state_value.setObjectName("stateValue")
-        self.confidence_value = QLabel("置信度 —")
-        self.context_value = QLabel("等待任务开始")
-        self.context_value.setWordWrap(True)
-        self.context_value.setObjectName("muted")
-        self.reason_value = QLabel("FlowGuard 会把当前行为分成主任务、必要绕路或真正偏航。")
-        self.reason_value.setWordWrap(True)
-        self.reason_value.setObjectName("muted")
-
-        self.timeline = QListWidget()
-        self.timeline.setObjectName("timeline")
-        self.timeline.setMinimumHeight(220)
-
-        self.anchor_position = QLabel("—")
-        self.anchor_problem = QLabel("—")
-        self.anchor_next = QLabel("—")
-        for label in (self.anchor_position, self.anchor_problem, self.anchor_next):
-            label.setWordWrap(True)
-            label.setObjectName("anchorValue")
-
-        self.timer = QTimer(self)
-        self.timer.setInterval(1800)
-        self.timer.timeout.connect(self.process_once)
-        self.snapshot_signal.connect(self._handle_snapshot)
-        self.monitor_error_signal.connect(self._handle_monitor_error)
-        self.analysis_result_signal.connect(self._handle_analysis_result)
-        self.analysis_error_signal.connect(self._handle_analysis_error)
-        self.analysis_done_signal.connect(self._handle_analysis_done)
-
-        self._build_ui()
-        self._apply_style()
-
-    def _build_controller(self) -> FlowGuardController:
-        data_dir = Path.home() / ".flowguard" / "sessions"
+        self._queued_snapshot = self._started_at = self._last_context = None
+        self._elapsed = 0.0
+        self._attempts = self._errors = self._retry_count = self._demo_step = 0
+        self._settings = None
+        self._consented = False
+        self._settings_error = ""
+        self._custom_controller = controller is not None
         try:
-            settings = APISettings.from_env()
-        except (OSError, ValueError) as exc:
-            self._model_message = f"模型配置无效，当前使用演示规则：{exc}"
-            classifier = MockClassifier()
-        else:
-            if settings.is_configured:
-                self._model_mode = "ai"
-                classifier = LLMActivityClassifier(LLMClient(settings))
-            else:
-                self._model_message = "未配置模型 API Key，当前使用演示规则；配置后才会启用真实模型判断。"
-                classifier = MockClassifier()
-        return FlowGuardController(
+            self._settings = APISettings.from_env()
+        except (ValueError, OSError) as exc:
+            self._settings_error = str(exc)
+        self.live_provider = WindowsContextProvider()
+        self.monitor = None
+        self.notification_policy = NotificationPolicy()
+        self.controller = controller or FlowGuardController(
             MockContextProvider(),
-            classifier,
+            MockClassifier(),
             SessionStore(data_dir),
             HistoryResumeAnchorGenerator(),
         )
+        self._build_ui()
+        self.setStyleSheet(STYLE)
+        self.snapshot_signal.connect(self._handle_snapshot)
+        self.monitor_error_signal.connect(self._handle_monitor_error)
+        self.analysis_signal.connect(self._analysis_finished)
+        self.clock_timer = QTimer(self)
+        self.clock_timer.setInterval(1000)
+        self.clock_timer.timeout.connect(self._refresh_clock)
+        self.clock_timer.start()
+        self.retry_timer = QTimer(self)
+        self.retry_timer.setSingleShot(True)
+        self.retry_timer.setInterval(15000)
+        self.retry_timer.timeout.connect(self.retry_analysis)
+        self.tray = QSystemTrayIcon(app_icon(), self)
+        self.tray.setToolTip("FlowGuard · 任务护航")
+        self.tray.messageClicked.connect(self._show_window)
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray.show()
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.toggle_session)
+        if demo:
+            self.task_input.setText(DEMO_TASK)
+        self._mode_changed()
+        self._sync_controls()
 
-    def _activate_demo_mode(self, message: str) -> None:
-        if self._model_mode != "custom":
-            self.controller.classifier = MockClassifier()
-        self._model_mode = "demo"
-        self._model_message = message
+    @property
+    def demo_mode(self):
+        return self.mode.currentData() == "demo"
 
-    def _build_ui(self) -> None:
-        root = QWidget()
-        root_layout = QVBoxLayout(root)
-        root_layout.setContentsMargins(30, 26, 30, 26)
-        root_layout.setSpacing(18)
-
-        header = QHBoxLayout()
-        title = QLabel("FlowGuard")
-        title.setObjectName("title")
-        subtitle = QLabel("智能任务护航与中断恢复助手")
-        subtitle.setObjectName("subtitle")
-        brand = QVBoxLayout()
-        brand.setSpacing(2)
-        brand.addWidget(title)
-        brand.addWidget(subtitle)
-        header.addLayout(brand)
-        header.addStretch(1)
-        header.addWidget(self.session_badge)
-        root_layout.addLayout(header)
-
-        task_bar = _card()
-        task_layout = QHBoxLayout(task_bar)
-        task_layout.setContentsMargins(16, 14, 16, 14)
-        task_layout.addWidget(self.task_input, 1)
-        task_layout.addWidget(self.start_button)
-        root_layout.addWidget(task_bar)
-
-        state_card = _card()
-        state_layout = QVBoxLayout(state_card)
-        state_layout.setContentsMargins(18, 16, 18, 16)
-        state_layout.addWidget(self._section_label("当前判断"))
-        state_row = QHBoxLayout()
-        state_row.addWidget(self.state_value)
-        state_row.addSpacing(14)
-        state_row.addWidget(self.confidence_value)
-        state_row.addStretch(1)
-        state_layout.addLayout(state_row)
-        state_layout.addWidget(self.context_value)
-        state_layout.addWidget(self.reason_value)
-
-        timeline_card = _card()
-        timeline_layout = QVBoxLayout(timeline_card)
-        timeline_layout.setContentsMargins(18, 16, 18, 16)
-        timeline_layout.addWidget(self._section_label("最近轨迹"))
-        timeline_layout.addWidget(self.timeline)
-
-        top_row = QHBoxLayout()
-        top_row.setSpacing(18)
-        top_row.addWidget(state_card, 1)
-        top_row.addWidget(timeline_card, 1)
-        root_layout.addLayout(top_row)
-
-        anchor_card = _card()
-        anchor_layout = QGridLayout(anchor_card)
-        anchor_layout.setContentsMargins(18, 16, 18, 16)
-        anchor_layout.setHorizontalSpacing(26)
-        anchor_layout.addWidget(self._section_label("Resume Anchor · 返回工作时先看这里"), 0, 0, 1, 2)
-        anchor_layout.addWidget(self._field_label("刚才做到哪里"), 1, 0)
-        anchor_layout.addWidget(self.anchor_position, 2, 0)
-        anchor_layout.addWidget(self._field_label("正在解决什么"), 1, 1)
-        anchor_layout.addWidget(self.anchor_problem, 2, 1)
-        anchor_layout.addWidget(self._field_label("下一步"), 3, 0)
-        anchor_layout.addWidget(self.anchor_next, 4, 0, 1, 2)
-        root_layout.addWidget(anchor_card)
-
-        privacy = QLabel("截图仅在内存中处理；暂停后不再采集。Windows 版本优先读取前台窗口变化，只有稳定变化后才抓取上下文。")
-        privacy.setObjectName("footer")
-        privacy.setWordWrap(True)
-        root_layout.addWidget(privacy)
-        self.setCentralWidget(root)
-
-    @staticmethod
-    def _section_label(text: str) -> QLabel:
-        label = QLabel(text)
-        label.setObjectName("sectionLabel")
-        return label
-
-    @staticmethod
-    def _field_label(text: str) -> QLabel:
-        label = QLabel(text)
-        label.setObjectName("fieldLabel")
-        return label
-
-    def toggle_session(self) -> None:
-        if self._running:
-            self.timer.stop()
-            self._running = False
-            self._generation += 1
-            self._queued_snapshot = None
-            self.controller.stop()
-            if self.monitor is not None:
-                self.monitor.stop()
-                self.monitor = None
-            self.task_input.setEnabled(True)
-            self.session_badge.setText("已暂停")
-            self.start_button.setText("继续护航")
+    def _mode_changed(self):
+        if not hasattr(self, "privacy"):
             return
-
-        task = self.task_input.text().strip()
-        if not task:
-            self.task_input.setFocus()
-            self.context_value.setText("请先输入一个具体任务，再开始护航。")
-            return
-        try:
-            self.controller.start(task)
-        except RuntimeError:
-            self.controller.stop()
-            self.controller.start(task)
-        self._generation += 1
-        self._queued_snapshot = None
-        self._running = True
-        self._last_event_marker = None
-        self.timeline.clear()
-        self.task_input.setEnabled(False)
-        self.start_button.setText("暂停")
-        if self.live_dependency_error is None:
-            try:
-                self.live_provider.register_own_window(int(self.winId()), self.windowTitle())
-                self.monitor = ContextMonitor(
-                    self.live_provider,
-                    on_snapshot=lambda snapshot: self.snapshot_signal.emit(snapshot),
-                    on_error=lambda error: self.monitor_error_signal.emit(error),
-                )
-                self.monitor.start(task)
-                self.session_badge.setText(
-                    "护航中 · 实时 AI"
-                    if self._model_mode == "ai"
-                    else "护航中 · 实时上下文 / 演示判断"
-                )
-                if self._model_mode == "demo":
-                    self.reason_value.setText(self._model_message)
-            except Exception as exc:
-                self.monitor = None
-                self._activate_demo_mode(f"实时监控启动失败，已回退演示模式：{exc}")
-                self.session_badge.setText("护航中 · 演示")
-                self.reason_value.setText(self._model_message)
-                self.process_once()
-                self.timer.start()
-        else:
-            self._activate_demo_mode(
-                f"当前环境未启用 Windows Context，已使用演示规则：{self.live_dependency_error}"
+        self.demo_panel.setVisible(self.demo_mode)
+        if self.demo_mode:
+            self.mode_note.setText(
+                "预设场景与关键词规则，不采集、不上传屏幕，也不代表模型能力。"
             )
-            self.session_badge.setText("护航中 · 演示")
-            self.reason_value.setText(self._model_message)
-            self.process_once()
-            self.timer.start()
+            self.privacy.setText(
+                "演示模式 · 场景为合成数据；文字轨迹保存在本机，可导出用于验收。"
+            )
+        else:
+            self.mode_note.setText(
+                "窗口稳定变化后分析 · 相同窗口不重复调用 · 低置信度不发系统提醒"
+            )
+            self.privacy.setText(
+                "实时模式将主屏截图、任务与窗口标题发送至所选模型服务商。截图不落盘；文字轨迹保存在本机。暂停停止新采集，已发出的请求无法撤回。"
+            )
+        self._sync_controls()
 
-    def process_once(self) -> None:
-        if not self._running:
+    def use_example(self):
+        self.task_input.setText(DEMO_TASK)
+        self.task_input.setFocus()
+
+    def open_settings(self):
+        if self.controller.task is not None:
+            self._message("请先结束当前会话，再更换模型。")
+            return False
+        dialog = SettingsDialog(self._settings, self)
+        if self._settings_error:
+            dialog.error.setText(self._settings_error)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._settings = dialog.settings
+            self._consented = True
+            self._settings_error = ""
+            self._message("模型连接已应用。开始实时护航后才会发送截图。")
+            return True
+        return False
+
+    def _message(self, text):
+        self.notice.setText(text)
+        self.notice.setVisible(bool(text))
+
+    def _sync_controls(self):
+        if not hasattr(self, "export_button"):
             return
+        active = self.controller.task is not None
+        self.task_input.setEnabled(not active)
+        self.mode.setEnabled(not active)
+        self.settings_button.setEnabled(not active)
+        self.sample_button.setEnabled(not active)
+        self.end_button.setEnabled(active)
+        self.demo_button.setEnabled(self._running and not self._analysis_busy)
+        self.start_button.setText(
+            "暂停"
+            if self._running
+            else "继续护航"
+            if self.controller.paused
+            else "开始护航"
+        )
+        self.export_button.setEnabled(
+            self.controller.history_store.current_directory is not None
+        )
+        self.correct_button.setEnabled(self.timeline.currentItem() is not None)
+        self.copy_button.setEnabled(self._last_context is not None)
+
+    def toggle_session(self):
         try:
-            context, result, anchor = self.controller.process_once()
-        except Exception as exc:  # keep a UI error from terminating the session
-            self.session_badge.setText("等待重试")
-            self.reason_value.setText(f"本次采集未完成：{exc}")
-            return
-        self._update_state(context, result, anchor)
+            if self._running:
+                self.controller.pause()
+                self._stop_capture()
+                self._persist_metrics()
+                self.session_badge.setText("已暂停 · 轨迹保留")
+                self._message("已停止新采集。继续护航会接上同一段任务。")
+            elif self.controller.paused:
+                self.controller.resume()
+                self._begin_capture()
+            else:
+                task = self.task_input.text().strip()
+                if not task:
+                    self.task_input.setFocus()
+                    self._message("先写下一个具体任务，再开始护航。")
+                    return
+                if not self.demo_mode:
+                    dependency_error = self.live_provider._dependency_error()
+                    if dependency_error:
+                        self._message("实时监控不可用：" + dependency_error)
+                        return
+                    if not self._consented and not self.open_settings():
+                        return
+                    if not self._settings or not self._settings.is_configured:
+                        self._message("请先连接模型，或选择交互演示。")
+                        return
+                    self.controller.classifier = LLMActivityClassifier(
+                        LLMClient(self._settings)
+                    )
+                elif not self._custom_controller:
+                    self.controller.classifier = MockClassifier()
+                self.controller.start(task)
+                self._elapsed = 0
+                self._attempts = self._errors = self._retry_count = self._demo_step = 0
+                self._last_context = None
+                self.timeline.clear()
+                self.orbit.set_state(None)
+                self.state_value.setText("等待上下文")
+                self.state_value.setStyleSheet("")
+                self.state_hint.setText("从第一步开始")
+                self.confidence_value.setText("尚无判断")
+                self.context_value.setText(
+                    "演示准备就绪"
+                    if self.demo_mode
+                    else "切换到工作窗口，稳定后会自动分析。"
+                )
+                self.reason_value.setText("每个判断都会给出依据，你也可以更正它。")
+                self.anchor_position.setText("还没有工作轨迹")
+                self.anchor_problem.setText("当前记录里没有明确的问题线索。")
+                self.anchor_next.setText("从任务目标开始。")
+                self.controller.history_store.set_metadata(
+                    mode="demo" if self.demo_mode else "live",
+                    provider="none"
+                    if self.demo_mode
+                    else self._settings.provider.value,
+                    model="scripted-keywords"
+                    if self.demo_mode
+                    else self._settings.model,
+                )
+                self._begin_capture()
+                if self.demo_mode:
+                    self.advance_demo()
+        except (OSError, ValueError, RuntimeError) as exc:
+            if self.controller.running:
+                try:
+                    self.controller.pause()
+                except OSError:
+                    self.controller.running = False
+                    self.controller.paused = True
+            self._stop_capture()
+            self._message(f"操作未完成：{exc}。记录已保留，可重试。")
+        self._sync_controls()
+        self._refresh_metrics()
 
-    def _handle_snapshot(self, snapshot: ContextSnapshot) -> None:
-        if not self._running:
+    def _begin_capture(self):
+        self._generation += 1
+        self._running = True
+        self._started_at = time.monotonic()
+        self._queued_snapshot = None
+        self._message("")
+        self.session_badge.setText("演示进行中" if self.demo_mode else "正在护航 · AI")
+        if not self.demo_mode:
+            generation = self._generation
+            self.live_provider.register_own_window(int(self.winId()))
+            self.monitor = ContextMonitor(
+                self.live_provider,
+                on_snapshot=lambda snapshot: self.snapshot_signal.emit(
+                    (generation, snapshot)
+                ),
+                on_error=lambda error: self.monitor_error_signal.emit(
+                    (generation, error)
+                ),
+            )
+            self.monitor.start(self.controller.task)
+
+    def _stop_capture(self):
+        self._generation += 1
+        self._running = False
+        if self._started_at is not None:
+            self._elapsed += time.monotonic() - self._started_at
+        self._started_at = None
+        self._queued_snapshot = None
+        self.retry_timer.stop()
+        self.retry_button.hide()
+        if self.monitor:
+            self.monitor.stop(timeout=0)
+            self.monitor = None
+
+    def end_session(self):
+        self._stop_capture()
+        try:
+            self._persist_metrics()
+            self.controller.stop()
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._message(f"会话结束未能保存：{exc}。请重试。")
+            self._sync_controls()
+            return
+        self.session_badge.setText("本次已结束")
+        self._message("这段任务已保存。可导出记录，或写下新的目标。")
+        self._sync_controls()
+        self._refresh_metrics()
+
+    def advance_demo(self):
+        if not self._running or not self.demo_mode or self._analysis_busy:
+            return
+        app, title = DEMO_STEPS[self._demo_step % len(DEMO_STEPS)]
+        self._demo_step += 1
+        snapshot = ContextSnapshot(
+            datetime.now().astimezone(), self.controller.task, app, title, b""
+        )
+        self._handle_snapshot((self._generation, snapshot))
+
+    def process_once(self):
+        self.advance_demo()
+
+    def _handle_snapshot(self, payload):
+        generation, snapshot = payload
+        if not self._running or generation != self._generation:
             return
         if self._analysis_busy:
-            self._queued_snapshot = snapshot
+            self._queued_snapshot = payload
             return
-
         self._analysis_busy = True
-        generation = self._generation
-        future = self._analysis_executor.submit(self.controller.process_snapshot, snapshot)
+        self._attempts += 1
+        controller_generation = self.controller.generation
+        self.session_badge.setText("正在分析…")
+        self._sync_controls()
 
-        def finish_analysis(completed) -> None:
-            if self._closing:
-                return
+        def analyze():
             try:
-                result = completed.result()
+                result = self.controller.process_snapshot(
+                    snapshot, generation=controller_generation
+                )
+                error = None
             except Exception as exc:
-                self.analysis_error_signal.emit((generation, exc))
-            else:
-                self.analysis_result_signal.emit((generation, result))
-            finally:
-                if not self._closing:
-                    self.analysis_done_signal.emit(generation)
+                result, error = None, exc
+            if not self._closing:
+                self.analysis_signal.emit((generation, result, error))
 
-        future.add_done_callback(finish_analysis)
+        threading.Thread(target=analyze, name="FlowGuardAnalysis", daemon=True).start()
 
-    def _handle_analysis_result(self, payload: object) -> None:
-        generation, result = payload
-        if generation != self._generation or not self._running:
-            return
-        context, classification, anchor = result
-        self._update_state(context, classification, anchor)
-
-    def _handle_analysis_error(self, payload: object) -> None:
-        generation, error = payload
-        if generation != self._generation or not self._running:
-            return
-        self.state_value.setText("暂不可用")
-        self.state_value.setStyleSheet(f"color: {COLORS['muted']};")
-        self.confidence_value.setText("置信度 —")
-        self.session_badge.setText("护航中 · 判断暂不可用")
-        self.reason_value.setText(f"本次处理未完成：{error}")
-
-    def _handle_analysis_done(self, generation: int) -> None:
+    def _analysis_finished(self, payload):
+        generation, result, error = payload
         self._analysis_busy = False
-        if not self._running:
-            self._queued_snapshot = None
+        if self._closing:
             return
-        snapshot = self._queued_snapshot
+        if self._running and generation == self._generation:
+            if error is not None and not isinstance(error, StaleContextError):
+                self._errors += 1
+                self._retry_count += 1
+                self.state_value.setText("暂不可用")
+                self.state_value.setStyleSheet("color: #68756C")
+                self.orbit.set_state(None)
+                self.confidence_value.setText("本次未产生有效判断")
+                self.session_badge.setText("分析未完成")
+                self.reason_value.setText(str(error))
+                self.retry_button.setVisible(not self.demo_mode)
+                if not self.demo_mode and self._retry_count <= 2:
+                    self.retry_timer.start()
+                    self._message("分析暂不可用，15 秒后重试；不会将失败写成偏航。")
+                else:
+                    self._message("本次分析未完成。可以重试，或切换窗口后再继续。")
+            elif result is not None:
+                self._retry_count = 0
+                self.retry_timer.stop()
+                self.retry_button.hide()
+                try:
+                    self._update_state(*result)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    self._message(
+                        f"读取轨迹失败：{exc}。本次判断已保存，请检查存储目录。"
+                    )
+        queued = self._queued_snapshot
         self._queued_snapshot = None
-        if snapshot is not None:
-            self._handle_snapshot(snapshot)
+        if queued and self._running:
+            self._handle_snapshot(queued)
+        self._sync_controls()
+        self._refresh_metrics()
 
-    def _handle_monitor_error(self, error: Exception) -> None:
-        if not self._running:
-            return
-        self.session_badge.setText("护航中 · 等待重试")
-        self.reason_value.setText(f"上下文采集暂未完成：{error}")
+    def retry_analysis(self):
+        if self._running and self.monitor is not None:
+            self.retry_timer.stop()
+            self.monitor.request_retry()
+            self._message("将在当前窗口稳定后重试。")
 
-    def _update_state(self, context: ContextSnapshot, result: ClassificationResult, anchor: ResumeAnchor) -> None:
-        label, color = STATE_LABELS[result.state]
-        if self._model_mode == "ai":
-            self.session_badge.setText("护航中 · 实时 AI")
-        self.state_value.setText(label)
-        self.state_value.setStyleSheet(f"color: {color};")
-        self.confidence_value.setText(f"置信度 {result.confidence:.0%}")
-        self.context_value.setText(f"{context.app_name}  ·  {context.window_title}")
+    def _handle_monitor_error(self, payload):
+        generation, error = payload
+        if self._running and generation == self._generation:
+            self.session_badge.setText("采集暂不可用")
+            self._message(f"无法采集当前窗口：{error}。窗口可用后自动重试。")
+
+    def _update_state(self, context, result, anchor):
+        self._last_context = context
+        state_text, color, hint = STATE_STYLE[result.state]
+        self.state_value.setText(state_text)
+        self.state_value.setStyleSheet(f"color: {color}")
+        self.state_hint.setText(hint)
+        self.orbit.set_state(result.state)
+        self.confidence_value.setText(
+            "预设演示 · 非模型结果"
+            if self.demo_mode
+            else f"模型置信度 {result.confidence:.0%}"
+            + (" · 证据有限，不发提醒" if result.confidence < 0.75 else "")
+        )
+        self.context_value.setText(f"{context.app_name} · {context.window_title}")
         self.reason_value.setText(result.task_relation or result.reason)
+        self.session_badge.setText("演示进行中" if self.demo_mode else "正在护航 · AI")
+        self._set_anchor(anchor)
+        self._refresh_timeline()
+        if result.state is ActivityState.DISTRACTION:
+            self._message(
+                "演示：这次切换可能偏离目标。准备好时，按右侧线索继续。"
+                if self.demo_mode
+                else "这次切换可能偏离目标。你可以更正判断，也可以按恢复线索继续。"
+            )
+        else:
+            self._message("")
+        if self.notification_policy.should_notify(result, live=not self.demo_mode):
+            if (
+                QSystemTrayIcon.isSystemTrayAvailable()
+                and QSystemTrayIcon.supportsMessages()
+            ):
+                self.tray.showMessage(
+                    "FlowGuard · 给回来留一条线索",
+                    "准备好时回到工作台，查看恢复线索。",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    6000,
+                )
+
+    def _set_anchor(self, anchor):
         self.anchor_position.setText(anchor.last_position)
         self.anchor_problem.setText(anchor.current_problem)
         self.anchor_next.setText(anchor.next_step)
 
-        events = self.controller.history_store.get_recent_events(8)
-        if not events:
-            return
-        latest = events[-1]
-        marker = (
-            latest.timestamp.isoformat(),
-            latest.app_name,
-            latest.window_title,
-            latest.state.value,
-        )
-        if marker == self._last_event_marker:
-            return
-        self._last_event_marker = marker
+    def _refresh_timeline(self):
+        events = self.controller.history_store.get_events()
+        selected = self.timeline.currentItem()
+        selected_index = selected.data(Qt.ItemDataRole.UserRole) if selected else None
         self.timeline.clear()
-        for event in reversed(events):
-            event_label, _ = STATE_LABELS[event.state]
+        for index in range(len(events) - 1, max(-1, len(events) - 51), -1):
+            event = events[index]
             stamp = event.timestamp.astimezone().strftime("%H:%M:%S")
-            item = QListWidgetItem(f"{stamp}   {event_label}   {event.window_title}")
-            item.setForeground(Qt.GlobalColor.white)
-            item.setToolTip(event.summary)
+            state_text, _, _ = STATE_STYLE[event.state]
+            item = QListWidgetItem(
+                f"{stamp}    {state_text}    {event.window_title[:100]}"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, index)
+            item.setToolTip(f"{event.app_name} · {event.window_title}\n{event.summary}")
             self.timeline.addItem(item)
+            if index == selected_index:
+                self.timeline.setCurrentItem(item)
+        self.empty_hint.setVisible(not events)
 
-    def _apply_style(self) -> None:
-        self.setStyleSheet(
-            f"""
-            QMainWindow, QWidget {{ background: {COLORS['canvas']}; color: {COLORS['text']}; font-family: 'Microsoft YaHei'; }}
-            QLabel {{ background: transparent; }}
-            QFrame#card {{ background: {COLORS['panel']}; border: 1px solid {COLORS['line']}; border-radius: 14px; }}
-            QLabel#title {{ color: {COLORS['text']}; font-size: 30px; font-weight: 700; }}
-            QLabel#subtitle {{ color: {COLORS['cyan']}; font-size: 14px; }}
-            QLabel#badge {{ color: {COLORS['cyan']}; background: #102E3A; border: 1px solid #225A67; border-radius: 11px; padding: 7px 14px; font-weight: 600; }}
-            QLabel#sectionLabel {{ color: {COLORS['cyan']}; font-size: 15px; font-weight: 700; padding-bottom: 5px; }}
-            QLabel#fieldLabel {{ color: {COLORS['muted']}; font-size: 12px; }}
-            QLabel#stateValue {{ font-size: 28px; font-weight: 700; }}
-            QLabel#muted, QLabel#footer {{ color: {COLORS['muted']}; font-size: 13px; }}
-            QLabel#anchorValue {{ color: {COLORS['text']}; font-size: 14px; line-height: 1.4; }}
-            QLineEdit {{ background: {COLORS['panel_2']}; border: 1px solid {COLORS['line']}; border-radius: 9px; padding: 11px 13px; color: {COLORS['text']}; font-size: 14px; }}
-            QLineEdit:focus {{ border: 1px solid {COLORS['cyan']}; }}
-            QPushButton#primaryButton {{ background: {COLORS['cyan']}; color: #07121D; border: none; border-radius: 9px; padding: 10px 20px; font-weight: 700; }}
-            QPushButton#primaryButton:hover {{ background: #72F3E4; }}
-            QListWidget#timeline {{ background: transparent; border: none; outline: none; padding: 2px; }}
-            QListWidget#timeline::item {{ padding: 9px 8px; border-bottom: 1px solid {COLORS['line']}; }}
-            QListWidget#timeline::item:selected {{ background: {COLORS['panel_2']}; }}
-            """
+    def _active_seconds(self):
+        return self._elapsed + (
+            time.monotonic() - self._started_at if self._started_at is not None else 0
         )
 
-    def closeEvent(self, event) -> None:  # noqa: N802 - Qt callback name
-        self._closing = True
-        self._running = False
-        self._generation += 1
-        self._queued_snapshot = None
-        if self.controller.running:
+    def _refresh_clock(self):
+        seconds = int(self._active_seconds())
+        self.elapsed_value.setText(
+            f"{seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}"
+            if seconds >= 3600
+            else f"{seconds // 60:02}:{seconds % 60:02}"
+        )
+
+    def _refresh_metrics(self):
+        self._refresh_clock()
+        try:
+            events = self.controller.history_store.get_events()
+        except (OSError, ValueError) as exc:
+            self._message(f"读取会话失败：{exc}")
+            return
+        self.event_value.setText(str(len(events)))
+        self.detour_value.setText(
+            str(sum(e.state is ActivityState.NECESSARY_DETOUR for e in events))
+        )
+        self.error_value.setText(str(self._errors))
+        self.empty_hint.setVisible(not events)
+
+    def _persist_metrics(self):
+        if self.controller.history_store.current_directory:
+            self.controller.history_store.set_metadata(
+                active_seconds=round(self._active_seconds(), 2),
+                analysis_attempts=self._attempts,
+                analysis_errors=self._errors,
+            )
+
+    def copy_anchor(self):
+        QApplication.clipboard().setText(
+            "\n".join(
+                [
+                    "上次做到：" + self.anchor_position.text(),
+                    "已知线索：" + self.anchor_problem.text(),
+                    "下一步：" + self.anchor_next.text(),
+                ]
+            )
+        )
+        self._message("恢复线索已复制。")
+
+    def export_session(self):
+        destination, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出任务记录",
+            str(Path.home() / "FlowGuard-session.json"),
+            "JSON (*.json)",
+        )
+        if not destination:
+            return
+        try:
+            self._persist_metrics()
+            path = self.controller.history_store.export(destination)
+            self._message(f"已导出：{path}。文件包含任务与窗口标题，请按需分享。")
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._message(f"导出未完成：{exc}")
+
+    def correct_selected(self):
+        item = self.timeline.currentItem()
+        if item is None:
+            return
+        index = item.data(Qt.ItemDataRole.UserRole)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("更正判断 · FlowGuard")
+        dialog.setMinimumWidth(420)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(label("你的意图，由你说了算。", "dialogTitle"))
+        form = QFormLayout()
+        state = QComboBox()
+        for value, (text, _, _) in STATE_STYLE.items():
+            state.addItem(text, value)
+        try:
+            events = self.controller.history_store.get_events()
+        except (OSError, ValueError) as exc:
+            self._message(f"读取记录失败：{exc}")
+            return
+        if not 0 <= index < len(events):
+            self._message("所选记录已不可用，请重新选择。")
+            return
+        state.setCurrentIndex(list(STATE_STYLE).index(events[index].state))
+        reason = QLineEdit()
+        reason.setPlaceholderText("这一步与任务有什么关系？")
+        reason.setMaxLength(500)
+        form.addRow("实际状态", state)
+        form.addRow("更正理由", reason)
+        layout.addLayout(form)
+        error = label("", "error", wrap=True)
+        layout.addWidget(error)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存更正")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        layout.addWidget(buttons)
+        buttons.rejected.connect(dialog.reject)
+
+        def save():
+            try:
+                self.controller.history_store.correct_event(
+                    index, state.currentData(), reason.text()
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                error.setText(str(exc))
+                return
+            dialog.accept()
+
+        buttons.accepted.connect(save)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            try:
+                self._refresh_timeline()
+                events = self.controller.history_store.get_events()
+                self._set_anchor(
+                    self.controller.resume_generator.generate(
+                        self.task_input.text().strip(), events
+                    )
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                self._message(f"更正已保存，刷新失败：{exc}")
+                return
+            if index == len(events) - 1:
+                text, color, hint = STATE_STYLE[events[index].state]
+                self.state_value.setText(text)
+                self.state_value.setStyleSheet(f"color: {color}")
+                self.state_hint.setText(hint)
+                self.orbit.set_state(events[index].state)
+                self.confidence_value.setText("用户更正 · 已保留原始判断")
+                self.reason_value.setText(events[index].summary)
+            self._message("已更正。原始判断与理由均保留在导出记录中；不会训练模型。")
+            self._refresh_metrics()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "anchor_card"):
+            compact = self.width() < 1000
+            self.sidebar.setVisible(not compact)
+            if compact != getattr(self, "_compact", None):
+                self._compact = compact
+                self.main_row.removeWidget(self.anchor_card)
+                self.main_row.addWidget(
+                    self.anchor_card, 1 if compact else 0, 0 if compact else 1
+                )
+                self.main_row.setColumnStretch(1, 0 if compact else 1)
+
+    def _show_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, event):
+        self._stop_capture()
+        try:
+            self._persist_metrics()
             self.controller.stop()
-        if self.monitor is not None:
-            self.monitor.stop()
-            self.monitor = None
-        self._analysis_executor.shutdown(wait=False, cancel_futures=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._message(f"保存失败：{exc}。请修复存储位置后再关闭。")
+            event.ignore()
+            return
+        self._closing = True
+        self.tray.hide()
         event.accept()
 
 
-def launch() -> int:
+def launch(*, demo=False, data_dir=None):
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("FlowGuard")
-    window = FlowGuardWindow()
+    app.setStyle("Fusion")
+    try:
+        window = FlowGuardWindow(demo=demo, data_dir=data_dir)
+    except (OSError, ValueError) as exc:
+        QMessageBox.critical(
+            None, "FlowGuard 无法启动", f"请检查会话存储目录是否可写。\n{exc}"
+        )
+        return 1
     window.show()
     return app.exec()
 
