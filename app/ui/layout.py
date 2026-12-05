@@ -64,6 +64,8 @@ class DashboardLayout:
         titles.addWidget(label("每次回来，都接得上。", "title"))
         titles.addWidget(label("理解必要的绕路，记住下一步。", "muted"))
         heading.addLayout(titles, 1)
+        self.theme_button = self._button("", self._toggle_theme, "textButton")
+        heading.addWidget(self.theme_button, 0, Qt.AlignmentFlag.AlignTop)
         self.session_badge = label("未开始", "badge")
         heading.addWidget(self.session_badge, 0, Qt.AlignmentFlag.AlignTop)
         body.addLayout(heading)
@@ -103,7 +105,7 @@ class DashboardLayout:
         self.sample_button = self._button(
             "填入示例任务", self.use_example, "textButton"
         )
-        self.demo_button = self._button("下一步演示 →", self.advance_demo, "textButton")
+        self.demo_button = self._button("下一步：编辑代码", self.advance_demo, "primaryButton")
         row.addWidget(self.sample_button)
         row.addStretch()
         row.addWidget(label("编辑 → 查资料 → 娱乐 → 返回", "small"))
@@ -112,6 +114,7 @@ class DashboardLayout:
         body.addWidget(task)
         self.notice = label("", "notice", wrap=True)
         self.notice.hide()
+        self.task_input.textChanged.connect(self._task_text_changed)
         body.addWidget(self.notice)
         row = QHBoxLayout()
         self.elapsed_value = label("00:00", "metricValue")

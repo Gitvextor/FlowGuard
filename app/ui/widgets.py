@@ -5,6 +5,8 @@ from PyQt6.QtGui import QColor, QPainter, QPen, QFont, QPixmap, QIcon
 from PyQt6.QtWidgets import QWidget, QLabel, QFrame, QSizePolicy
 from app.core.models import ActivityState
 
+from .theme import HEN_COLORS
+
 STATE_STYLE = {
     ActivityState.MAIN_TASK: ("主任务", "#23745B", "直接推进你的目标"),
     ActivityState.NECESSARY_DETOUR: ("必要绕路", "#96702C", "查找资料，也是在前进"),
@@ -31,16 +33,16 @@ def card(name="card"):
     return widget
 
 
-def app_icon():
+def app_icon(warm=False):
     pixmap = QPixmap(64, 64)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setBrush(QColor("#23745B"))
+    painter.setBrush(QColor(HEN_COLORS["#23745B"] if warm else "#23745B"))
     painter.setPen(Qt.PenStyle.NoPen)
     painter.drawRoundedRect(QRectF(1, 1, 62, 62), 18, 18)
     painter.setPen(
-        QPen(QColor("#F4F7EB"), 5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        QPen(QColor(HEN_COLORS["#F4F7EB"] if warm else "#F4F7EB"), 5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
     )
     painter.drawLine(20, 44, 20, 20)
     painter.drawLine(20, 20, 44, 20)
@@ -52,6 +54,7 @@ def app_icon():
 class Orbit(QWidget):
     def __init__(self):
         super().__init__()
+        self.warm = False
         self.state = None
         self.setMinimumSize(140, 140)
         self.setMaximumSize(190, 190)
@@ -68,7 +71,10 @@ class Orbit(QWidget):
         side = min(self.width(), self.height()) - 18
         box = QRectF((self.width() - side) / 2, (self.height() - side) / 2, side, side)
         color = STATE_STYLE[self.state][1] if self.state else "#9AA69B"
-        painter.setPen(QPen(QColor("#E3E9DF"), 10))
+        track = "#E3E9DF"
+        if self.warm:
+            color, track = HEN_COLORS[color], HEN_COLORS[track]
+        painter.setPen(QPen(QColor(track), 10))
         painter.drawEllipse(box.adjusted(8, 8, -8, -8))
         painter.setPen(
             QPen(QColor(color), 10, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)

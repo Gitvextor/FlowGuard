@@ -72,7 +72,7 @@ class SettingsDialog(QDialog):
     def _provider_changed(self, provider):
         self.key.clear()
         self.model.setText(
-            "gpt-4o-mini" if provider == "openai" else "gemini-2.5-flash"
+            "gpt-4o-mini" if provider == "openai" else "gemini-3.5-flash-lite"
         )
         self.endpoint.setText(
             "https://api.openai.com/v1"

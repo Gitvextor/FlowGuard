@@ -94,7 +94,7 @@ class APISettings:
         return cls(
             provider=provider,
             api_key=os.getenv("GEMINI_API_KEY", ""),
-            model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+            model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
             base_url="https://generativelanguage.googleapis.com",
             timeout_seconds=float(os.getenv("FLOWGUARD_LLM_TIMEOUT", "30")),
         )

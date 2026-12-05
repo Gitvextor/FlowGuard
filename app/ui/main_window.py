@@ -6,7 +6,7 @@ import time
 import threading
 from datetime import datetime
 from pathlib import Path
-from PyQt6.QtCore import QTimer, Qt, pyqtSignal
+from PyQt6.QtCore import QSettings, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QShortcut, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
@@ -29,6 +29,7 @@ from app.controller.base_controller import (
     StaleContextError,
 )
 from app.ai import HistoryResumeAnchorGenerator, LLMActivityClassifier, LLMClient
+from app.ai.activity_classifier import InsufficientTaskEvidence
 from app.config.api_config import APISettings
 from app.context import ContextMonitor, WindowsContextProvider
 from app.core.models import ActivityState, ContextSnapshot
@@ -37,14 +38,16 @@ from app.storage.session_store import SessionStore
 from .widgets import STATE_STYLE, label, app_icon
 from .settings_dialog import SettingsDialog
 from .layout import DashboardLayout
-from .theme import STYLE
+from .theme import STYLE, HEN_STYLE, HEN_COLORS
+from .companion import Companion
 
 DEMO_TASK = "完成 Priority Scheduling 实验与报告"
+EMPTY_TASK_HINT = "先写下一个具体任务，再开始护航。"
 DEMO_STEPS = [
-    ("Code.exe", "scheduler.py · Priority Scheduling 实验"),
-    ("msedge.exe", "Priority scheduling documentation · 查阅调度算法"),
-    ("msedge.exe", "bilibili · 无关娱乐推荐"),
-    ("Code.exe", "test_scheduler.py · 验证调度结果"),
+    ("编辑代码", "Code.exe", "scheduler.py · 编辑优先级调度逻辑"),
+    ("查资料", "msedge.exe", "Priority scheduling documentation · 查阅调度算法"),
+    ("看娱乐视频", "msedge.exe", "bilibili · 无关娱乐推荐"),
+    ("返回代码", "Code.exe", "test_scheduler.py · 验证调度结果"),
 ]
 
 
@@ -56,7 +59,9 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
     def __init__(self, controller=None, *, demo=False, data_dir=None):
         super().__init__()
         self.setWindowTitle("FlowGuard · 任务护航")
-        self.setWindowIcon(app_icon())
+        self.preferences = QSettings("FlowGuard", "FlowGuard")
+        self.warm = self.preferences.value("appearance/theme", "hen") != "sage"
+        self._state_color = None
         self.resize(1240, 900)
         self.setMinimumSize(820, 650)
         self._closing = self._running = self._analysis_busy = False
@@ -64,6 +69,8 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         self._queued_snapshot = self._started_at = self._last_context = None
         self._elapsed = 0.0
         self._attempts = self._errors = self._retry_count = self._demo_step = 0
+        self._retry_pending = False
+        self._retry_window = None
         self._settings = None
         self._consented = False
         self._settings_error = ""
@@ -82,7 +89,8 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
             HistoryResumeAnchorGenerator(),
         )
         self._build_ui()
-        self.setStyleSheet(STYLE)
+        self.pet = Companion(self._show_window, self._pet_context_current,
+                             self.toggle_session, self.end_session)
         self.snapshot_signal.connect(self._handle_snapshot)
         self.monitor_error_signal.connect(self._handle_monitor_error)
         self.analysis_signal.connect(self._analysis_finished)
@@ -94,7 +102,8 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         self.retry_timer.setSingleShot(True)
         self.retry_timer.setInterval(15000)
         self.retry_timer.timeout.connect(self.retry_analysis)
-        self.tray = QSystemTrayIcon(app_icon(), self)
+        self.tray = QSystemTrayIcon(self)
+        self._apply_theme()
         self.tray.setToolTip("FlowGuard · 任务护航")
         self.tray.messageClicked.connect(self._show_window)
         if QSystemTrayIcon.isSystemTrayAvailable():
@@ -104,6 +113,26 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
             self.task_input.setText(DEMO_TASK)
         self._mode_changed()
         self._sync_controls()
+
+    def _apply_theme(self):
+        self.setStyleSheet(HEN_STYLE if self.warm else STYLE)
+        self.theme_button.setText("切回鼠尾草绿" if self.warm else "试用母鸡暖色")
+        self.orbit.warm = self.warm
+        self.orbit.update()
+        self._set_state_color(self._state_color)
+        icon = app_icon(self.warm)
+        self.setWindowIcon(icon)
+        self.tray.setIcon(icon)
+
+    def _toggle_theme(self):
+        self.warm = not self.warm
+        self.preferences.setValue("appearance/theme", "hen" if self.warm else "sage")
+        self._apply_theme()
+
+    def _set_state_color(self, original):
+        self._state_color = original
+        color = HEN_COLORS.get(original, original) if self.warm else original
+        self.state_value.setStyleSheet(f"color: {color}" if color else "")
 
     @property
     def demo_mode(self):
@@ -152,6 +181,10 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         self.notice.setText(text)
         self.notice.setVisible(bool(text))
 
+    def _task_text_changed(self, text):
+        if text.strip() and self.notice.text() == EMPTY_TASK_HINT:
+            self._message("")
+
     def _sync_controls(self):
         if not hasattr(self, "export_button"):
             return
@@ -161,7 +194,19 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         self.settings_button.setEnabled(not active)
         self.sample_button.setEnabled(not active)
         self.end_button.setEnabled(active)
+        step = self._demo_step % len(DEMO_STEPS)
+        next_action = DEMO_STEPS[step][0]
+        self.demo_button.setText(
+            "再演一轮" if self._demo_step and step == 0 else f"下一步：{next_action}"
+        )
+        self.demo_button.setVisible(active and self.demo_mode)
         self.demo_button.setEnabled(self._running and not self._analysis_busy)
+        # Keep the next useful action visually primary, including after a pause.
+        start_style = "secondaryButton" if self._running and self.demo_mode else "primaryButton"
+        if self.start_button.objectName() != start_style:
+            self.start_button.setObjectName(start_style)
+            self.start_button.style().unpolish(self.start_button)
+            self.start_button.style().polish(self.start_button)
         self.start_button.setText(
             "暂停"
             if self._running
@@ -190,7 +235,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
                 task = self.task_input.text().strip()
                 if not task:
                     self.task_input.setFocus()
-                    self._message("先写下一个具体任务，再开始护航。")
+                    self._message(EMPTY_TASK_HINT)
                     return
                 if not self.demo_mode:
                     dependency_error = self.live_provider._dependency_error()
@@ -214,7 +259,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
                 self.timeline.clear()
                 self.orbit.set_state(None)
                 self.state_value.setText("等待上下文")
-                self.state_value.setStyleSheet("")
+                self._set_state_color(None)
                 self.state_hint.setText("从第一步开始")
                 self.confidence_value.setText("尚无判断")
                 self.context_value.setText(
@@ -251,6 +296,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         self._refresh_metrics()
 
     def _begin_capture(self):
+        self.pet.begin(self.demo_mode, self.task_input.text())
         self._generation += 1
         self._running = True
         self._started_at = time.monotonic()
@@ -272,6 +318,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
             self.monitor.start(self.controller.task)
 
     def _stop_capture(self):
+        self.pet.status("paused", "歇一会儿。点我可以继续。")
         self._generation += 1
         self._running = False
         if self._started_at is not None:
@@ -280,6 +327,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         self._queued_snapshot = None
         self.retry_timer.stop()
         self.retry_button.hide()
+        self._retry_pending = False
         if self.monitor:
             self.monitor.stop(timeout=0)
             self.monitor = None
@@ -294,6 +342,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
             self._sync_controls()
             return
         self.session_badge.setText("本次已结束")
+        self.pet.retire()
         self._message("这段任务已保存。可导出记录，或写下新的目标。")
         self._sync_controls()
         self._refresh_metrics()
@@ -301,7 +350,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
     def advance_demo(self):
         if not self._running or not self.demo_mode or self._analysis_busy:
             return
-        app, title = DEMO_STEPS[self._demo_step % len(DEMO_STEPS)]
+        _, app, title = DEMO_STEPS[self._demo_step % len(DEMO_STEPS)]
         self._demo_step += 1
         snapshot = ContextSnapshot(
             datetime.now().astimezone(), self.controller.task, app, title, b""
@@ -315,9 +364,27 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         generation, snapshot = payload
         if not self._running or generation != self._generation:
             return
+        identity = (snapshot.app_name, snapshot.window_title)
+        if identity != self._retry_window:
+            self._retry_window = identity
+            self._retry_count = 0
+        self.retry_timer.stop()
+        self.retry_button.hide()
+        if self._retry_pending:
+            self._message("已采集工作窗口，正在等待模型返回结果。")
+            self._retry_pending = False
+        self.context_value.setText(" · ".join(identity))
+        self.state_value.setText("正在分析")
+        self._set_state_color(None)
+        self.state_hint.setText("正在等待当前窗口的判断")
+        self.reason_value.clear()
+        self.confidence_value.clear()
+        self.orbit.set_state(None)
         if self._analysis_busy:
             self._queued_snapshot = payload
+            self.pet.status("thinking", "新窗口等待分析", caption="等待分析")
             return
+        self.pet.status("thinking", f"正在分析 {snapshot.app_name}")
         self._analysis_busy = True
         self._attempts += 1
         controller_generation = self.controller.generation
@@ -343,19 +410,46 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         if self._closing:
             return
         if self._running and generation == self._generation:
-            if error is not None and not isinstance(error, StaleContextError):
+            if isinstance(error, InsufficientTaskEvidence):
+                self._retry_count = 0
+                self.retry_timer.stop()
+                self.state_value.setText("判断待定")
+                self.state_hint.setText("还不能确认这个窗口与当前任务的关系")
+                self.confidence_value.clear()
+                self.reason_value.setText(str(error))
+                self.session_badge.setText("证据不足")
+                self._message("已分析当前窗口。打开具体内容后，可重试判断。")
+                self.retry_button.setText("重试当前窗口")
+                self.retry_button.setEnabled(True)
+                self.retry_button.setVisible(not self.demo_mode)
+                self.pet.status("waiting", "画面线索不足", caption="判断待定")
+            elif error is not None and not isinstance(error, StaleContextError):
                 self._errors += 1
                 self._retry_count += 1
                 self.state_value.setText("暂不可用")
-                self.state_value.setStyleSheet("color: #68756C")
+                self._set_state_color("#68756C")
                 self.orbit.set_state(None)
                 self.confidence_value.setText("本次未产生有效判断")
                 self.session_badge.setText("分析未完成")
-                self.reason_value.setText(str(error))
+                detail = str(error)
+                network_error = any(word in detail.lower() for word in (
+                    "eof", "timeout", "timed out", "超时", "connection", "connecterror",
+                    "disconnected", "temporarily unavailable", "http 503", "503 unavailable",
+                ))
+                self.state_hint.setText("模型连接中断，当前窗口尚未分类" if network_error else "当前窗口尚未分类")
+                self.pet.status("error", "点我打开工作台查看原因。", caption="连接异常" if network_error else "分析失败")
+                if "unexpected_eof_while_reading" in detail.lower():
+                    detail = ("TLS 加密连接提前关闭，未收到完整响应。"
+                              "错误信息无法确定是网络、代理还是服务端关闭了连接。"
+                              "\n技术信息：" + detail)
+                self.reason_value.setText(detail)
+                self.retry_button.setEnabled(True)
+                self.retry_button.setText("重试当前窗口")
                 self.retry_button.setVisible(not self.demo_mode)
-                if not self.demo_mode and self._retry_count <= 2:
-                    self.retry_timer.start()
-                    self._message("分析暂不可用，15 秒后重试；不会将失败写成偏航。")
+                if network_error and not self.demo_mode and self._retry_count <= 2:
+                    delay = 5 if self._retry_count == 1 else 15
+                    self.retry_timer.start(delay * 1000)
+                    self._message(f"连接暂不可用，{delay} 秒后重新采集当前窗口。")
                 else:
                     self._message("本次分析未完成。可以重试，或切换窗口后再继续。")
             elif result is not None:
@@ -376,22 +470,46 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         self._refresh_metrics()
 
     def retry_analysis(self):
-        if self._running and self.monitor is not None:
+        if self._running and self.monitor is not None and not self._retry_pending:
+            self._retry_pending = True
             self.retry_timer.stop()
             self.monitor.request_retry()
-            self._message("将在当前窗口稳定后重试。")
+            self.retry_button.setText("已接收重试 · 等待工作窗口")
+            self.retry_button.setEnabled(False)
+            self.session_badge.setText("等待工作窗口")
+            self.state_value.setText("等待重新采集")
+            self.state_hint.setText("请切回要分析的窗口，停留片刻。")
+            self.pet.status("waiting", "重试已接收，请切回工作窗口", caption="等待重试")
+            self._message("重试已接收。请切回报告或其他工作窗口，窗口稳定后会自动分析。")
 
     def _handle_monitor_error(self, payload):
         generation, error = payload
         if self._running and generation == self._generation:
+            if self._retry_pending:
+                self._retry_pending = False
+                self.retry_button.setEnabled(True)
+                self.retry_button.setText("重试当前窗口")
+                self.state_value.setText("采集失败")
+                self.state_hint.setText("采集工作窗口时发生错误")
+                self.reason_value.setText(str(error))
             self.session_badge.setText("采集暂不可用")
+            self.pet.status("error", "采集失败。点我打开工作台查看原因。", caption="采集失败")
             self._message(f"无法采集当前窗口：{error}。窗口可用后自动重试。")
 
     def _update_state(self, context, result, anchor):
         self._last_context = context
+        if self._queued_snapshot is None:
+            if result.state is ActivityState.DISTRACTION and (self.demo_mode or result.confidence >= 0.75):
+                self.pet.status("alert", "可能偏航了。这个页面与任务有关吗？", level=1)
+            elif result.state is ActivityState.NECESSARY_DETOUR:
+                self.pet.status("detour", "必要绕路 · 正在为任务查资料或做准备")
+            elif result.state is ActivityState.MAIN_TASK:
+                self.pet.status("return", "主任务 · 工作位置已记下")
+            else:
+                self.pet.status("waiting", "线索不足 · 可以更正判断", caption="判断待定")
         state_text, color, hint = STATE_STYLE[result.state]
         self.state_value.setText(state_text)
-        self.state_value.setStyleSheet(f"color: {color}")
+        self._set_state_color(color)
         self.state_hint.setText(hint)
         self.orbit.set_state(result.state)
         self.confidence_value.setText(
@@ -576,9 +694,11 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
                 self._message(f"更正已保存，刷新失败：{exc}")
                 return
             if index == len(events) - 1:
+                if self._running:
+                    self.pet.status("waiting", "已按你的更正更新判断", caption="已更正")
                 text, color, hint = STATE_STYLE[events[index].state]
                 self.state_value.setText(text)
-                self.state_value.setStyleSheet(f"color: {color}")
+                self._set_state_color(color)
                 self.state_hint.setText(hint)
                 self.orbit.set_state(events[index].state)
                 self.confidence_value.setText("用户更正 · 已保留原始判断")
@@ -604,7 +724,31 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         self.raise_()
         self.activateWindow()
 
+    def _pet_context_current(self):
+        if not self._running or self._analysis_busy or self._last_context is None:
+            return False
+        if self.demo_mode:
+            return True
+        window = self.live_provider.get_foreground_window()
+        return (window.available and not window.is_self and
+                (window.app_name, window.window_title) ==
+                (self._last_context.app_name, self._last_context.window_title))
+
     def closeEvent(self, event):
+        if self.controller.task is not None:
+            box = QMessageBox(self)
+            box.setWindowTitle("FlowGuard · 任务尚未结束")
+            box.setText("收起工作台并保留桌宠，还是结束本次任务？")
+            keep = box.addButton("最小化，保留任务", QMessageBox.ButtonRole.AcceptRole)
+            finish = box.addButton("结束任务并退出", QMessageBox.ButtonRole.DestructiveRole)
+            box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(keep)
+            box.exec()
+            if box.clickedButton() is not finish:
+                event.ignore()
+                if box.clickedButton() is keep:
+                    self.showMinimized()
+                return
         self._stop_capture()
         try:
             self._persist_metrics()
@@ -614,6 +758,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
             event.ignore()
             return
         self._closing = True
+        self.pet.retire()
         self.tray.hide()
         event.accept()
 

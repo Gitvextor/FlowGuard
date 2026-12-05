@@ -150,13 +150,13 @@ class MockClassifier:
         title = context.window_title.lower()
         if "stackoverflow" in title or "documentation" in title:
             state = ActivityState.NECESSARY_DETOUR
-            relation = "演示规则命中资料检索关键词；结果仅用于展示。"
+            relation = f"查阅资料：{context.window_title}"
         elif "bilibili" in title or "entertainment" in title:
             state = ActivityState.DISTRACTION
-            relation = "演示规则命中娱乐关键词；结果仅用于展示。"
+            relation = f"演示中的娱乐页面：{context.window_title}"
         else:
             state = ActivityState.MAIN_TASK
-            relation = "未命中演示关键词；这不能证明行为与任务相关。"
+            relation = f"工作窗口：{context.window_title}"
         return ClassificationResult(
             state=state,
             confidence=0.4,

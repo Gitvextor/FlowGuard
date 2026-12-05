@@ -1,5 +1,7 @@
 """Calm, high-contrast palette and native focus states."""
 
+import re
+
 STYLE = """
 QMainWindow, QScrollArea, QWidget { background: #F7F8F3; color: #233D31; font-family: 'Microsoft YaHei UI', 'Segoe UI'; font-size: 13px; }
 QLabel { background: transparent; }
@@ -35,6 +37,7 @@ QPushButton:focus { border: 2px solid #458669; }
 QPushButton:disabled { color: #91A08E; border-color: #E1E6DD; background: #F1F4ED; }
 QPushButton#primaryButton { color: white; background: #23745B; border-color: #23745B; font-weight: 600; padding: 10px 22px; }
 QPushButton#primaryButton:hover { background: #195B46; }
+QPushButton#primaryButton:disabled { color: #647366; background: #E6EBE3; border-color: #D4DDCE; }
 QPushButton#textButton { color: #356B50; border: none; background: transparent; padding: 6px 8px; font-size: 11px; }
 QPushButton#textButton:hover { background: #E6EEDC; }
 QPushButton#textButton:disabled { color: #96A38F; }
@@ -47,3 +50,56 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
 QDialog { background: #F7F8F3; }
 QCheckBox { spacing: 8px; }
 """
+
+# Matching swatches for the original sage and warm hen themes.
+HEN_COLORS = {
+    "#F7F8F3": "#FFF9EE",
+    "#233D31": "#48332B",
+    "#ECF0E7": "#F7E8D2",
+    "#DDE4D8": "#E5D1B6",
+    "#E0E6DC": "#EADBC8",
+    "#EAF1E4": "#FCEACD",
+    "#D3E1CC": "#EBCFA6",
+    "#F0F3EB": "#F8EFDF",
+    "#23745B": "#97432E",
+    "#66836C": "#846142",
+    "#627568": "#75604E",
+    "#68796C": "#77624F",
+    "#215C46": "#703C25",
+    "#DDE8D6": "#F1D7B4",
+    "#35654E": "#713D2F",
+    "#E7EDDE": "#F7E1C9",
+    "#526D58": "#755137",
+    "#215E44": "#783D23",
+    "#F3EEDB": "#FBE7CA",
+    "#6D582B": "#6D4724",
+    "#A44635": "#9C3442",
+    "#FCFDF9": "#FFFDF8",
+    "#CED9CB": "#D6BDA4",
+    "#D7E8D0": "#F1D2AA",
+    "#458669": "#AD6140",
+    "#D4DDCE": "#DDC7AE",
+    "#F9FBF5": "#FFF9EF",
+    "#E5EDDE": "#F6E4CF",
+    "#91A08E": "#A08E81",
+    "#E1E6DD": "#E6D8C8",
+    "#F1F4ED": "#F4EBE0",
+    "#195B46": "#783425",
+    "#647366": "#756352",
+    "#E6EBE3": "#EEE1D1",
+    "#356B50": "#874731",
+    "#E6EEDC": "#F5E2C9",
+    "#96A38F": "#A18D79",
+    "#EDF0E8": "#F3E9DC",
+    "#E5EDDF": "#F9E4C8",
+    "#204B37": "#593525",
+    "#CCD8C6": "#DBC3A7",
+    "#9AA69B": "#AD947B",
+    "#E3E9DF": "#EEDCC4",
+    "#96702C": "#866017",
+    "#B35D49": "#AA3549",
+    "#68756C": "#796855",
+    "#F4F7EB": "#FFF5E3",
+}
+
+HEN_STYLE = re.sub(r"#[0-9A-F]{6}", lambda match: HEN_COLORS[match[0]], STYLE)

@@ -6,7 +6,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (
@@ -35,6 +35,8 @@ class DashboardTests(unittest.TestCase):
         APP.processEvents()
 
     def tearDown(self):
+        if self.window.controller.task is not None:
+            self.window.end_session()
         self.window.close()
         APP.processEvents()
         self.temp.cleanup()
@@ -55,6 +57,19 @@ class DashboardTests(unittest.TestCase):
         QTest.mouseClick(self.window.start_button, Qt.MouseButton.LeftButton)
         self.assertIn("具体任务", self.window.notice.text())
         self.assertIsNone(self.window.controller.task)
+        self.window.task_input.setText("   ")
+        self.assertTrue(self.window.notice.isVisible())
+        QTest.mouseClick(self.window.sample_button, Qt.MouseButton.LeftButton)
+        self.assertFalse(self.window.notice.isVisible())
+
+    def test_typing_clears_only_the_empty_task_notice(self):
+        self.window.toggle_session()
+        QTest.keyClicks(self.window.task_input, "Read")
+        self.assertFalse(self.window.notice.isVisible())
+        self.window._message("已导出文件")
+        self.window.task_input.setText("复核报告")
+        self.assertTrue(self.window.notice.isVisible())
+        self.assertEqual(self.window.notice.text(), "已导出文件")
 
     def test_four_step_demo_pause_resume_end_and_export(self):
         with patch.object(
@@ -65,6 +80,8 @@ class DashboardTests(unittest.TestCase):
             self.start()
             self.assertEqual(self.window.state_value.text(), "主任务")
             directory = self.window.controller.history_store.session_dir
+            self.assertEqual(self.window.demo_button.text(), "下一步：查资料")
+            self.assertEqual(self.window.start_button.objectName(), "secondaryButton")
             QTest.mouseClick(self.window.demo_button, Qt.MouseButton.LeftButton)
             self.wait_analysis()
             self.assertEqual(self.window.state_value.text(), "必要绕路")
@@ -73,6 +90,8 @@ class DashboardTests(unittest.TestCase):
             QTest.qWait(50)
             self.assertEqual(paused, self.window._active_seconds())
             self.assertEqual(self.window.timeline.count(), 2)
+            self.assertFalse(self.window.demo_button.isEnabled())
+            self.assertEqual(self.window.demo_button.text(), "下一步：看娱乐视频")
             QTest.mouseClick(self.window.start_button, Qt.MouseButton.LeftButton)
             self.assertEqual(
                 self.window.controller.history_store.session_dir, directory
@@ -81,9 +100,15 @@ class DashboardTests(unittest.TestCase):
             self.wait_analysis()
             self.assertEqual(self.window.state_value.text(), "可能偏航")
             self.assertNotIn("bilibili", self.window.anchor_position.text())
+            self.assertEqual(self.window.demo_button.text(), "下一步：返回代码")
             QTest.mouseClick(self.window.demo_button, Qt.MouseButton.LeftButton)
             self.wait_analysis()
             self.assertEqual(self.window.state_value.text(), "主任务")
+            self.assertEqual(self.window.demo_button.text(), "再演一轮")
+            self.assertIn("scheduler.py · 编辑", self.window.anchor_position.text())
+            self.assertIn("查阅调度算法", self.window.anchor_problem.text())
+            self.assertIn("已回到「test_scheduler.py", self.window.anchor_next.text())
+            self.assertNotIn("关键词", self.window.anchor_problem.text())
             QTest.mouseClick(self.window.end_button, Qt.MouseButton.LeftButton)
             self.assertEqual(self.window.timeline.count(), 4)
             self.assertFalse(self.window._running)
@@ -113,6 +138,62 @@ class DashboardTests(unittest.TestCase):
         )
         self.assertEqual(self.window.timeline.count(), 1)
         self.assertNotIn("old.exe", self.window.context_value.text())
+
+    def test_retry_click_acknowledges_wait_and_blocks_duplicate_requests(self):
+        self.start()
+        monitor = Mock()
+        self.window.monitor = monitor
+        button = self.window.retry_button
+        button.show()
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        self.assertEqual(self.window.session_badge.text(), "等待工作窗口")
+        self.assertFalse(button.isEnabled())
+        self.window.retry_analysis()
+        monitor.request_retry.assert_called_once()
+        self.window.advance_demo()
+        self.wait_analysis()
+        self.assertFalse(self.window._retry_pending)
+        self.assertTrue(button.isHidden())
+
+    def test_pet_stays_visible_and_escalation_can_be_dismissed(self):
+        self.start()
+        pet = self.window.pet
+        self.window.showMinimized()
+        APP.processEvents()
+        self.assertTrue(pet.isVisible())
+        for _ in range(2):
+            self.window.advance_demo()
+            self.wait_analysis()
+        self.assertEqual((pet.level, pet.warning.interval()), (1, 10000))
+        pet.dashboard.click()
+        pet.still_current = lambda: False
+        pet.escalate()
+        self.assertEqual(pet.level, 1)
+        self.assertTrue(pet.warning.isActive())
+        self.assertTrue(pet.caption.isHidden())
+        pet.still_current = lambda: True
+        pet.escalate()
+        self.assertEqual(pet.level, 2)
+        pet.escalate()
+        self.assertEqual(pet.level, 3)
+        self.assertFalse(pet.warning.isActive())
+        pet.dismiss.click()
+        self.assertEqual(pet.level, 0)
+        self.window.advance_demo()
+        self.wait_analysis()
+        self.assertEqual(pet.bird.pose, "return")
+        pet.bird.clicked.emit()
+        self.assertTrue(pet.pause.isVisible())
+        pet.pause.click()
+        self.assertEqual(pet.bird.pose, "paused")
+        self.assertEqual(pet.pause.text(), "继续")
+        pet.pause.click()
+        self.assertTrue(self.window._running)
+        pet.bird.clicked.emit()
+        pet.dashboard.click()
+        self.assertFalse(self.window.isMinimized())
+        pet.finish.click()
+        self.assertFalse(pet.isVisible())
 
     def test_slow_network_does_not_block_pause(self):
         entered, release = threading.Event(), threading.Event()
@@ -195,7 +276,7 @@ class SettingsTests(unittest.TestCase):
         dialog.key.setText("do-not-send-to-another-provider")
         dialog.provider.setCurrentText("gemini")
         self.assertEqual(dialog.key.text(), "")
-        self.assertEqual(dialog.model.text(), "gemini-2.5-flash")
+        self.assertEqual(dialog.model.text(), "gemini-3.5-flash-lite")
         dialog.close()
 
 

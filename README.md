@@ -16,7 +16,7 @@ python -m venv D:\jianglingtian\flowguard\.venv
 & D:\jianglingtian\flowguard\.venv\Scripts\python.exe main.py --demo --data-dir D:\jianglingtian\flowguard\sessions
 ```
 
-点击“开始护航”，再依次点“下一步演示”：编程 → 查资料 → 娱乐偏航 → 返回编程。暂停后继续会保留同一会话。选中轨迹可以更正判断、填写理由；结束后仍可导出 JSON。
+点击“开始护航”，按绿色按钮依次查资料、看娱乐视频、返回代码。返回时，恢复卡会列出中断前的工作位置、最近的相关线索和当前窗口。暂停后继续会保留同一会话。选中轨迹可以更正判断、填写理由，结束后仍可导出 JSON。
 
 `python main.py` 也会打开桌面应用，初始选择安全的交互演示。`--ui` 保留兼容；`--foundation` 运行早期底座验收。
 
