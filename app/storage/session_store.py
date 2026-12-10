@@ -101,9 +101,24 @@ class SessionStore:
             )
             self._write_json(path, history)
 
-    def get_events(self) -> list[HistoryEvent]:
+    def list_sessions(self):
+        sessions = []
+        with self._lock:
+            for path in sorted(self.root_dir.glob("*/session.json"), reverse=True):
+                try:
+                    data = self._read_json(path)
+                    sessions.append((path.parent.name, str(data["task"]), str(data["started_at"])))
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+        return sessions
+
+    def get_events(self, session_id: str | None = None) -> list[HistoryEvent]:
         with self._lock:
             directory = self.current_directory
+            if session_id is not None:
+                if not session_id or Path(session_id).name != session_id or session_id in {".", ".."}:
+                    raise ValueError("无效的会话标识")
+                directory = self.root_dir / session_id
             if directory is None:
                 return []
             try:
@@ -138,6 +153,7 @@ class SessionStore:
                             record["window_title"],
                             ActivityState(record["state"]),
                             record["summary"],
+                            reason=record.get("reason", ""),
                         )
                     )
                 return events

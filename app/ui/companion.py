@@ -2,7 +2,7 @@
 
 from PyQt6.QtCore import QElapsedTimer, QPoint, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPolygon, QRegion, QPen
-from PyQt6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
+from PyQt6.QtWidgets import QApplication, QLabel, QPushButton, QWidget, QMenu
 
 
 # Left-facing buff hen, traced on the pixel grid of the supplied reference.
@@ -27,9 +27,11 @@ class Bird(QWidget):
         self.flap_frame = -1
         self.origin = None
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip("点母鸡展开操作 · 拖动搬家")
+        self.setToolTip("点母鸡展开操作 · 拖动搬家 · 右键调整大小")
 
     def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
         self.origin = event.globalPosition().toPoint()
         self.start_pos = self.window().pos()
 
@@ -48,6 +50,7 @@ class Bird(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         scale = 5 if self.flap_frame >= 0 else 4
+        scale *= self.width() / (110 if self.flap_frame >= 0 else 90)
         p.scale(scale, scale)
         p.fillRect(4, 19, 13, 1, QColor(57, 40, 37, 65))
         hop = (0, -1, -2, -1)[self.frame % 4] if self.pose == "alert" else 0
@@ -91,7 +94,7 @@ GLYPHS = {
 def draw_token(widget, symbol, ink, tail=False):
     p = QPainter(widget)
     p.setPen(Qt.PenStyle.NoPen)
-    unit = widget.width() // 16 if tail else 2
+    unit = widget.width() / 16
     p.scale(unit, unit)
     for y in range(19 if tail else 16):
         for x in range(16):
@@ -119,8 +122,10 @@ class Cloud(QLabel):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        w = self.width()
-        h = self.height() - 12
+        zoom = self.parentWidget().zoom
+        painter.scale(zoom, zoom)
+        w = round(self.width()/zoom)
+        h = round(self.height()/zoom) - 12
         points = [(10,2),(w-10,2),(w-10,5),(w-5,5),(w-5,10),(w-2,10),
                   (w-2,h-8),(w-6,h-8),(w-6,h-3),(w-11,h-3),(w-11,h),
                   (w//2+8,h),(w//2-3,h+9),(w//2-3,h),(10,h),(10,h-3),
@@ -151,13 +156,26 @@ class ActionBubble(QPushButton):
         draw_token(self, symbol, "#98652e" if self.underMouse() else ink)
 
 
+# Seconds between consecutive alerts while the distracting window stays active.
+REMINDER_PACES = {"温和": 30, "标准": 10, "紧凑": 5}
+FOLLOWUP_SECONDS = 15
+PET_SIZES = (75, 100, 125, 150)
+
+
 class Companion(QWidget):
-    def __init__(self, open_dashboard, still_current, pause_resume, end_session):
-        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
+    alert_changed = pyqtSignal(int)
+    size_requested = pyqtSignal(int)
+
+    def __init__(self, open_dashboard, still_current, pause_resume, end_session, *, preview_parent=None):
+        self.embedded = preview_parent is not None
+        flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
                          Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
+        super().__init__(preview_parent, Qt.WindowType.Widget if self.embedded else flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, self.embedded)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setWindowTitle("FlowGuard · 农场母鸡")
+        self.zoom = 1.0
         self.setFixedSize(268, 165)
         self.still_current = still_current
         self.bird = Bird()
@@ -178,7 +196,8 @@ class Companion(QWidget):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setGeometry(x, y, 32, 32)
             b.setStyleSheet("QPushButton{background:#fff4d8;color:#5d4037;border:2px solid #956e58;border-radius:14px;font:bold 12px 'Microsoft YaHei UI'} QPushButton:hover{background:#ffe4a7}")
-            b.clicked.connect(callback)
+            if callback is not None:
+                b.clicked.connect(callback)
             return b
         self.dashboard = button("工作台", 60, 80, open_dashboard)
         self.pause = button("暂停", 169, 75, pause_resume)
@@ -194,7 +213,8 @@ class Companion(QWidget):
         self.clock.setInterval(180)
         self.clock.timeout.connect(self.animate)
         self.warning = QTimer(self)
-        self.warning.setInterval(10000)
+        self.level = 0
+        self.set_intervals((10, 10, FOLLOWUP_SECONDS))
         self.warning.setTimerType(Qt.TimerType.PreciseTimer)
         self.warning.timeout.connect(self.escalate)
         self.demo = False
@@ -204,6 +224,50 @@ class Companion(QWidget):
         self.followup.setInterval(500)
         self.followup.timeout.connect(self.check_followup)
         self.task_text = ""
+
+    def set_size(self, percent):
+        self.zoom = percent / 100
+        self.setFixedSize(round(268*self.zoom), round(165*self.zoom))
+        for button, x, y in ((self.dashboard,60,80), (self.pause,169,75),
+                             (self.finish,179,119), (self.dismiss,58,124)):
+            self._place(button, x, y, 32, 32)
+        self._place_bird()
+        self._place_caption()
+        self.refresh_mask()
+        self.fit_screen()
+        self.update()
+
+    def _place(self, widget, x, y, width, height):
+        w, h = round(width*self.zoom), round(height*self.zoom)
+        widget.setFixedSize(w, h)
+        widget.move(round(x*self.zoom), round(y*self.zoom))
+
+    def _place_bird(self):
+        bounds = (80, 65, 110, 100) if self.bird.flap_frame >= 0 else (90, 78, 90, 80)
+        self._place(self.bird, *bounds)
+
+    def _place_caption(self):
+        width, height = ((134,57), (164,64), (198,70), (246,76))[self.level]
+        self._place(self.caption, 126-width//2, max(0,75-height), width, height)
+
+    def contextMenuEvent(self, event):
+        if self.embedded:
+            return
+        menu = QMenu(self)
+        menu.addSection("桌宠大小")
+        for percent in PET_SIZES:
+            action = menu.addAction(f"{percent}%")
+            action.setCheckable(True)
+            action.setChecked(round(self.zoom*100) == percent)
+            action.triggered.connect(lambda checked, n=percent: self.size_requested.emit(n))
+        menu.exec(event.globalPos())
+        menu.deleteLater()
+
+    def set_intervals(self, values):
+        self.intervals = values
+        delay = values[1 if self.level == 2 else 0] * 1000
+        if self.warning.interval() != delay:
+            self.warning.setInterval(delay)
 
     def hide_caption(self):
         if not self.menu:
@@ -238,8 +302,7 @@ class Companion(QWidget):
 
     def reset_bird(self):
         self.bird.flap_frame = -1
-        self.bird.setFixedSize(90, 80)
-        self.bird.move(90, 78)
+        self._place_bird()
 
     def check_followup(self):
         if not self.still_current():
@@ -247,7 +310,7 @@ class Companion(QWidget):
             return
         if not self.hold.isValid():
             self.hold.start()
-        if self.hold.elapsed() < 15000:
+        if self.hold.elapsed() < 1000 * self.intervals[2]:
             return
         self.followup.stop()
         prompt = "回去继续写报告？" if "报告" in self.task_text else "回去继续任务？"
@@ -256,13 +319,14 @@ class Companion(QWidget):
         self.caption.setToolTip(prompt)
         self.caption.setAccessibleName(prompt)
         self.caption.update()
-        self.bird.setFixedSize(110, 100)
-        self.bird.move(80, 65)
         self.bird.flap_frame = 0
+        self._place_bird()
         self.bird.update()
         self.refresh_mask()
 
     def fit_screen(self):
+        if self.embedded:
+            return
         r = QApplication.primaryScreen().availableGeometry()
         self.move(max(r.left(), min(self.x(), r.right()-self.width()+1)),
                   max(r.top(), min(self.y(), r.bottom()-self.height()+1)))
@@ -272,6 +336,7 @@ class Companion(QWidget):
         self.reset_bird()
         self.warning.stop()
         self.level = level
+        self.alert_changed.emit(level)
         self.bird.pose = pose
         self.caption.setText(("演示" if self.demo else "实时") + " · " + message)
         self.caption.symbol = {"detour":"signpost", "alert":"alert", "error":"offline", "paused":"pause",
@@ -286,8 +351,7 @@ class Companion(QWidget):
         self.caption.short_label = caption or (("可能偏航","仍在偏航","回到任务")[level-1]
                                                if level else labels.get(pose,"护航中"))
         self.caption.level = level
-        width, height = ((134, 57), (164, 64), (198, 70), (246, 76))[level]
-        self.caption.setGeometry(126-width//2, 75-height if height < 75 else 0, width, height)
+        self._place_caption()
         self.caption.update()
         self.dismiss.setVisible(level > 0)
         self.pause.setText("继续" if pose == "paused" else "暂停")
@@ -301,7 +365,7 @@ class Companion(QWidget):
         self.fit_screen()
         self.bird.update()
         if level in (1, 2):
-            self.warning.start()
+            self.warning.start(self.intervals[level-1] * 1000)
         elif level == 3:
             self.hold.start()
             self.followup.start()

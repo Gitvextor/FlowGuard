@@ -16,7 +16,6 @@ from PyQt6.QtWidgets import (
     QDialog,
     QVBoxLayout,
     QFormLayout,
-    QComboBox,
     QLineEdit,
     QDialogButtonBox,
     QListWidgetItem,
@@ -35,7 +34,7 @@ from app.context import ContextMonitor, WindowsContextProvider
 from app.core.models import ActivityState, ContextSnapshot
 from app.notifications import NotificationPolicy
 from app.storage.session_store import SessionStore
-from .widgets import STATE_STYLE, label, app_icon
+from .widgets import farm_art, PopupComboBox, STATE_STYLE, label, app_icon
 from .settings_dialog import SettingsDialog
 from .layout import DashboardLayout
 from .theme import STYLE, HEN_STYLE, HEN_COLORS
@@ -91,6 +90,10 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         self._build_ui()
         self.pet = Companion(self._show_window, self._pet_context_current,
                              self.toggle_session, self.end_session)
+        self.pet.set_intervals(self.reminder_page.intervals)
+        self.pet.set_size(self.reminder_page.percent)
+        self.pet.size_requested.connect(self.reminder_page.choose_size)
+        self.reminder_page.size_changed.connect(self.pet.set_size)
         self.snapshot_signal.connect(self._handle_snapshot)
         self.monitor_error_signal.connect(self._handle_monitor_error)
         self.analysis_signal.connect(self._analysis_finished)
@@ -117,6 +120,11 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
     def _apply_theme(self):
         self.setStyleSheet(HEN_STYLE if self.warm else STYLE)
         self.theme_button.setText("切回鼠尾草绿" if self.warm else "试用母鸡暖色")
+        self.brand_logo.setFixedSize(116 if self.warm else 42, 60 if self.warm else 44)
+        if self.warm:
+            self.brand_logo.setPixmap(farm_art("wing-crest").scaledToWidth(116, Qt.TransformationMode.SmoothTransformation))
+        else:
+            self.brand_logo.setText("F")
         self.orbit.warm = self.warm
         self.orbit.update()
         self._set_state_color(self._state_color)
@@ -130,6 +138,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         self._apply_theme()
 
     def _set_state_color(self, original):
+        self._sync_pet_bubble()
         self._state_color = original
         color = HEN_COLORS.get(original, original) if self.warm else original
         self.state_value.setStyleSheet(f"color: {color}" if color else "")
@@ -161,6 +170,16 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
     def use_example(self):
         self.task_input.setText(DEMO_TASK)
         self.task_input.setFocus()
+        self._acknowledge(self.sample_button, "已填入，可以开始了")
+
+    def _acknowledge(self, button, text):
+        if not hasattr(button, "feedback_timer"):
+            original = button.text()
+            button.feedback_timer = QTimer(button)
+            button.feedback_timer.setSingleShot(True)
+            button.feedback_timer.timeout.connect(lambda: button.setText(original))
+        button.setText(text)
+        button.feedback_timer.start(2000)
 
     def open_settings(self):
         if self.controller.task is not None:
@@ -194,6 +213,11 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         self.settings_button.setEnabled(not active)
         self.sample_button.setEnabled(not active)
         self.end_button.setEnabled(active)
+        self.stage_bar.setVisible(active and self.demo_mode)
+        self.stage_bar.setRange(0, len(DEMO_STEPS))
+        stage = (self._demo_step - 1) % len(DEMO_STEPS) + 1 if self._demo_step else 0
+        self.stage_bar.setValue(stage)
+        self.stage_bar.setToolTip(f"演示场景进度 {stage}/{len(DEMO_STEPS)}")
         step = self._demo_step % len(DEMO_STEPS)
         next_action = DEMO_STEPS[step][0]
         self.demo_button.setText(
@@ -227,7 +251,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
                 self._stop_capture()
                 self._persist_metrics()
                 self.session_badge.setText("已暂停 · 轨迹保留")
-                self._message("已停止新采集。继续护航会接上同一段任务。")
+                self._message("歇一会儿吧。轨迹已保留，回来点「继续护航」。")
             elif self.controller.paused:
                 self.controller.resume()
                 self._begin_capture()
@@ -268,6 +292,9 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
                     else "切换到工作窗口，稳定后会自动分析。"
                 )
                 self.reason_value.setText("每个判断都会给出依据，你也可以更正它。")
+                self.anchor_empty.show()
+                for field in self.anchor_fields:
+                    field.hide()
                 self.anchor_position.setText("还没有工作轨迹")
                 self.anchor_problem.setText("当前记录里没有明确的问题线索。")
                 self.anchor_next.setText("从任务目标开始。")
@@ -297,6 +324,8 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
 
     def _begin_capture(self):
         self.pet.begin(self.demo_mode, self.task_input.text())
+        if not self.preferences.value("pet/visible", True, type=bool):
+            self.pet.hide()
         self._generation += 1
         self._running = True
         self._started_at = time.monotonic()
@@ -343,7 +372,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
             return
         self.session_badge.setText("本次已结束")
         self.pet.retire()
-        self._message("这段任务已保存。可导出记录，或写下新的目标。")
+        self._message("收工了。这次的任务轨迹已保存。")
         self._sync_controls()
         self._refresh_metrics()
 
@@ -510,7 +539,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         state_text, color, hint = STATE_STYLE[result.state]
         self.state_value.setText(state_text)
         self._set_state_color(color)
-        self.state_hint.setText(hint)
+        self.state_hint.clear()
         self.orbit.set_state(result.state)
         self.confidence_value.setText(
             "预设演示 · 非模型结果"
@@ -544,6 +573,9 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
                 )
 
     def _set_anchor(self, anchor):
+        self.anchor_empty.hide()
+        for field in self.anchor_fields:
+            field.show()
         self.anchor_position.setText(anchor.last_position)
         self.anchor_problem.setText(anchor.current_problem)
         self.anchor_next.setText(anchor.next_step)
@@ -558,10 +590,10 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
             stamp = event.timestamp.astimezone().strftime("%H:%M:%S")
             state_text, _, _ = STATE_STYLE[event.state]
             item = QListWidgetItem(
-                f"{stamp}    {state_text}    {event.window_title[:100]}"
+                f"{stamp}    ●    {state_text}          {event.app_name} · {event.window_title[:100]}\n{event.judgment_details}"
             )
             item.setData(Qt.ItemDataRole.UserRole, index)
-            item.setToolTip(f"{event.app_name} · {event.window_title}\n{event.summary}")
+            item.setToolTip(f"{event.app_name} · {event.window_title}\n{event.judgment_details}")
             self.timeline.addItem(item)
             if index == selected_index:
                 self.timeline.setCurrentItem(item)
@@ -580,6 +612,9 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
             else f"{seconds // 60:02}:{seconds % 60:02}"
         )
 
+        if self.pages.currentIndex() == 1:
+            self.stats_page.values[0].setText(self.elapsed_value.text())
+
     def _refresh_metrics(self):
         self._refresh_clock()
         try:
@@ -592,7 +627,17 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
             str(sum(e.state is ActivityState.NECESSARY_DETOUR for e in events))
         )
         self.error_value.setText(str(self._errors))
+        drift = sum(e.state is ActivityState.DISTRACTION for e in events)
+        self.drift_value.setText(str(drift))
+        self.focus_value.setText(f"{(len(events)-drift)/len(events):.0%}" if events else "—")
         self.empty_hint.setVisible(not events)
+        if self.pages.currentIndex() == 1:
+            self.stats_page.update_counts(
+                self.task_input.text() if self.controller.history_store.current_directory else "",
+                self.elapsed_value.text(), events, drift, self._errors,
+            )
+        elif self.pages.currentIndex() == 2:
+            self.history_page.refresh()
 
     def _persist_metrics(self):
         if self.controller.history_store.current_directory:
@@ -612,7 +657,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
                 ]
             )
         )
-        self._message("恢复线索已复制。")
+        self._acknowledge(self.copy_button, "已复制 ✓")
 
     def export_session(self):
         destination, _ = QFileDialog.getSaveFileName(
@@ -641,7 +686,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         layout = QVBoxLayout(dialog)
         layout.addWidget(label("你的意图，由你说了算。", "dialogTitle"))
         form = QFormLayout()
-        state = QComboBox()
+        state = PopupComboBox()
         for value, (text, _, _) in STATE_STYLE.items():
             state.addItem(text, value)
         try:
@@ -699,7 +744,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
                 text, color, hint = STATE_STYLE[events[index].state]
                 self.state_value.setText(text)
                 self._set_state_color(color)
-                self.state_hint.setText(hint)
+                self.state_hint.clear()
                 self.orbit.set_state(events[index].state)
                 self.confidence_value.setText("用户更正 · 已保留原始判断")
                 self.reason_value.setText(events[index].summary)
@@ -711,6 +756,7 @@ class FlowGuardWindow(QMainWindow, DashboardLayout):
         if hasattr(self, "anchor_card"):
             compact = self.width() < 1000
             self.sidebar.setVisible(not compact)
+            self.page_picker.setVisible(compact)
             if compact != getattr(self, "_compact", None):
                 self._compact = compact
                 self.main_row.removeWidget(self.anchor_card)

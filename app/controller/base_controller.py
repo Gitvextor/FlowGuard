@@ -115,6 +115,7 @@ class FlowGuardController:
                 context.window_title,
                 result.state,
                 result.task_relation or result.reason,
+                reason=result.reason,
             )
             history = self.history_store.get_events() + [event]
             anchor = self.resume_generator.generate(task, history)

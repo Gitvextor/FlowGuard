@@ -35,6 +35,21 @@ class HistoryEvent:
     window_title: str
     state: ActivityState
     summary: str
+    reason: str = ""
+
+    @property
+    def judgment_details(self) -> str:
+        corrected = self.summary.startswith("用户更正：")
+        details = []
+        if self.reason:
+            heading = "原判依据" if corrected else "判定依据"
+            details.append(f"{heading}：{self.reason}")
+        if corrected:
+            details.append(self.summary)
+        elif self.summary and self.summary != self.reason:
+            label = "任务关联" if self.reason else "当时记录"
+            details.append(f"{label}：{self.summary}")
+        return "\n".join(details) or "这条记录没有保存判断说明。"
 
 
 @dataclass

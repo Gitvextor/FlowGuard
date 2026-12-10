@@ -4,13 +4,12 @@ from PyQt6.QtWidgets import (
     QDialog,
     QVBoxLayout,
     QFormLayout,
-    QComboBox,
     QLineEdit,
     QCheckBox,
     QDialogButtonBox,
 )
 from app.config.api_config import APISettings, LLMProvider
-from .widgets import label
+from .widgets import PopupComboBox, label
 
 
 class SettingsDialog(QDialog):
@@ -28,7 +27,7 @@ class SettingsDialog(QDialog):
             )
         )
         form = QFormLayout()
-        self.provider = QComboBox()
+        self.provider = PopupComboBox()
         self.provider.addItems(["openai", "gemini"])
         self.key = QLineEdit()
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
